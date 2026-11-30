@@ -7,10 +7,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/S-F-I-N-K-S/template/internal/worker/positions"
 	"github.com/google/uuid"
 	"go.uber.org/goleak"
 	"go.uber.org/mock/gomock"
+
+	"github.com/S-F-I-N-K-S/template/internal/worker/positions"
 )
 
 func TestMain(m *testing.M) {
