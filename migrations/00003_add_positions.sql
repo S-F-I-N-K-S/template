@@ -13,11 +13,6 @@ CREATE TABLE trip_positions (
 CREATE INDEX trip_positions_trip_recorded_idx
     ON trip_positions (trip_id, recorded_at, id);
 
-CREATE INDEX trips_active_stale_since_idx
-    ON trips (COALESCE(last_position_at, started_at))
-    WHERE status = 'active';
-
 -- +goose Down
-DROP INDEX trips_active_stale_since_idx;
 DROP TABLE trip_positions;
 ALTER TABLE trips DROP COLUMN last_position_at;

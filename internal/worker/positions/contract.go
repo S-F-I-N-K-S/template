@@ -1,4 +1,5 @@
 //go:generate go tool mockgen -source ${GOFILE} -destination mocks_test.go -package ${GOPACKAGE}_test
+//go:generate go tool mockgen -source ${GOFILE} -destination mocks_internal_test.go -package ${GOPACKAGE} -self_package github.com/S-F-I-N-K-S/template/internal/worker/positions
 package positions
 
 import (
@@ -22,9 +23,10 @@ type (
 	}
 	metrics interface {
 		StaleCheck(ctx context.Context, result string)
-		QueueSizeAdd(ctx context.Context, delta int64)
-		WorkersActiveAdd(ctx context.Context, delta int64)
+		QueueSize(ctx context.Context, value int64)
+		WorkersActive(ctx context.Context, value int64)
 		PositionRequestResult(ctx context.Context, result string, seconds float64)
+		PositionRequestDropped(ctx context.Context)
 	}
 	logger interface {
 		InfoCtx(ctx context.Context, msg string, args ...any)

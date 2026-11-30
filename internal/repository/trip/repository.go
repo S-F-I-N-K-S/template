@@ -73,7 +73,7 @@ func (r *Repository) GetByID(ctx context.Context, id uuid.UUID) (domaintrip.Trip
 		"id", "user_id", "driver_id",
 		"start_latitude", "start_longitude",
 		"end_latitude", "end_longitude",
-		"price", columnStatus, "started_at", "finished_at",
+		"price", columnStatus, "started_at", "finished_at", "last_position_at",
 	).From("trips").Where(squirrel.Eq{"id": id}).ToSql()
 	if err != nil {
 		return domaintrip.Trip{}, fmt.Errorf("build select trip query: %w", err)
@@ -87,7 +87,7 @@ func (r *Repository) GetByID(ctx context.Context, id uuid.UUID) (domaintrip.Trip
 		&t.ID, &t.UserID, &t.DriverID,
 		&t.StartPoint.Latitude, &t.StartPoint.Longitude,
 		&t.EndPoint.Latitude, &t.EndPoint.Longitude,
-		&t.Price, &stat, &t.StartedAt, &t.FinishedAt,
+		&t.Price, &stat, &t.StartedAt, &t.FinishedAt, &t.LastPositionAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domaintrip.Trip{}, domaintrip.ErrTripNotFound

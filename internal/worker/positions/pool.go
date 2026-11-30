@@ -2,7 +2,10 @@ package positions
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -31,6 +34,7 @@ type Config struct {
 type task struct {
 	tripID   uuid.UUID
 	driverID uuid.UUID
+	seq      uint64
 	scanLink trace.Link
 }
 
@@ -46,14 +50,18 @@ type Pool struct {
 
 	queue chan task
 
-	mu     sync.Mutex
-	queued map[uuid.UUID]struct{} // поездки сейчас в очереди или в обработке — дедупликация и отмена
+	mu      sync.Mutex
+	queued  map[uuid.UUID]uint64
+	nextSeq uint64
+
+	activeWorkers atomic.Int64
 
 	wg       sync.WaitGroup
 	stopScan chan struct{}
 	scanDone chan struct{}
 
-	cancel context.CancelFunc
+	cancel     context.CancelFunc
+	scanCancel context.CancelFunc
 }
 
 func New(cfg Config, scan lister, push pusher, m metrics, log logger, clk clock, ticker Ticker, tracer trace.Tracer) *Pool {
@@ -70,7 +78,7 @@ func New(cfg Config, scan lister, push pusher, m metrics, log logger, clk clock,
 		ticker:   ticker,
 		tracer:   tracer,
 		queue:    make(chan task, cfg.QueueSize),
-		queued:   make(map[uuid.UUID]struct{}, cfg.QueueSize),
+		queued:   make(map[uuid.UUID]uint64, cfg.QueueSize),
 		stopScan: make(chan struct{}),
 		scanDone: make(chan struct{}),
 	}
@@ -80,37 +88,46 @@ func (p *Pool) Start() {
 	rootCtx, cancel := context.WithCancel(context.Background())
 	p.cancel = cancel
 
+	scanCtx, scanCancel := context.WithCancel(rootCtx)
+	p.scanCancel = scanCancel
+
 	for range p.cfg.Workers {
 		p.wg.Add(1)
 		go p.runWorker(rootCtx)
 	}
-	go p.runScanner(rootCtx)
+	go p.runScanner(scanCtx)
 }
 
 func (p *Pool) Stop(ctx context.Context) error {
 	close(p.stopScan)
-	<-p.scanDone
+	if p.scanCancel != nil {
+		p.scanCancel()
+	}
+
+	var errs []error
+	select {
+	case <-p.scanDone:
+	case <-ctx.Done():
+		errs = append(errs, fmt.Errorf("stop scanner: %w", ctx.Err()))
+	}
 	p.ticker.Stop()
 
-	close(p.queue)
-
-	done := make(chan struct{})
+	workersDone := make(chan struct{})
 	go func() {
 		p.wg.Wait()
-		close(done)
+		close(workersDone)
 	}()
 
-	var err error
 	select {
-	case <-done:
+	case <-workersDone:
 	case <-ctx.Done():
-		err = ctx.Err()
+		errs = append(errs, fmt.Errorf("stop workers: %w", ctx.Err()))
 	}
 
 	if p.cancel != nil {
 		p.cancel()
 	}
-	return err
+	return errors.Join(errs...)
 }
 
 func (p *Pool) Cancel(tripID uuid.UUID) {
@@ -121,6 +138,7 @@ func (p *Pool) Cancel(tripID uuid.UUID) {
 
 func (p *Pool) runScanner(ctx context.Context) {
 	defer close(p.scanDone)
+	defer close(p.queue)
 	for {
 		select {
 		case <-p.stopScan:
@@ -160,17 +178,21 @@ func (p *Pool) enqueue(ctx context.Context, t StaleTrip, scanLink trace.Link) {
 		return
 	}
 
-	p.queued[t.TripID] = struct{}{}
+	p.nextSeq++
+	seq := p.nextSeq
+	p.queued[t.TripID] = seq
 
 	select {
-	case p.queue <- task{tripID: t.TripID, driverID: t.DriverID, scanLink: scanLink}:
+	case p.queue <- task{tripID: t.TripID, driverID: t.DriverID, seq: seq, scanLink: scanLink}:
+		queueLen := len(p.queue)
 		p.mu.Unlock()
 		p.m.StaleCheck(ctx, resultQueued)
-		p.m.QueueSizeAdd(ctx, 1)
+		p.m.QueueSize(ctx, int64(queueLen))
 	default:
 		delete(p.queued, t.TripID)
 		p.mu.Unlock()
 		p.m.StaleCheck(ctx, resultDropped)
+		p.m.PositionRequestDropped(ctx)
 		p.log.WarnCtx(ctx, "position request queue is full, dropping stale check",
 			"trip_id", t.TripID, "driver_id", t.DriverID)
 	}
@@ -186,7 +208,7 @@ func (p *Pool) runWorker(ctx context.Context) {
 			if !ok {
 				return
 			}
-			p.m.QueueSizeAdd(ctx, -1)
+			p.m.QueueSize(ctx, int64(len(p.queue)))
 			p.process(ctx, t)
 		}
 	}
@@ -194,9 +216,9 @@ func (p *Pool) runWorker(ctx context.Context) {
 
 func (p *Pool) process(ctx context.Context, t task) {
 	p.mu.Lock()
-	_, stillQueued := p.queued[t.tripID]
+	curSeq, stillQueued := p.queued[t.tripID]
 	p.mu.Unlock()
-	if !stillQueued {
+	if !stillQueued || curSeq != t.seq {
 		return
 	}
 
@@ -207,8 +229,10 @@ func (p *Pool) process(ctx context.Context, t task) {
 		attribute.String("positions.driver_id", t.driverID.String()),
 	)
 
-	p.m.WorkersActiveAdd(ctx, 1)
-	defer p.m.WorkersActiveAdd(ctx, -1)
+	p.m.WorkersActive(ctx, p.activeWorkers.Add(1))
+	defer func() {
+		p.m.WorkersActive(ctx, p.activeWorkers.Add(-1))
+	}()
 
 	reqCtx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
 	defer cancel()
@@ -218,7 +242,9 @@ func (p *Pool) process(ctx context.Context, t task) {
 	elapsed := p.clk.Now().Sub(start).Seconds()
 
 	p.mu.Lock()
-	delete(p.queued, t.tripID)
+	if cur, ok := p.queued[t.tripID]; ok && cur == t.seq {
+		delete(p.queued, t.tripID)
+	}
 	p.mu.Unlock()
 
 	if pushErr != nil {

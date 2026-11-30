@@ -63,13 +63,13 @@ func (r *Repository) ListStaleActive(ctx context.Context, staleAfter time.Durati
 	defer cancel()
 
 	q := transaction.QuerierFromContext(ctx, r.pool)
-	threshold := now.Add(-staleAfter)
 
 	query, args, err := sq.Select("id", "driver_id", "COALESCE(last_position_at, started_at) AS since").
 		From("trips").
 		Where(squirrel.And{
 			squirrel.Eq{columnStatus: string(domaintrip.StatusActive)},
-			squirrel.Expr("COALESCE(last_position_at, started_at) < ?", threshold),
+			squirrel.Expr("COALESCE(last_position_at, started_at) < ?::timestamptz - make_interval(secs => ?::float8)",
+				now, staleAfter.Seconds()),
 		}).
 		OrderBy("since ASC").
 		ToSql()

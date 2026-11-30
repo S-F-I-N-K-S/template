@@ -3,161 +3,171 @@ package positions
 import (
 	"context"
 	"errors"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/trace"
+	"go.uber.org/mock/gomock"
 )
+
+type testMocks struct {
+	lister  *Mocklister
+	pusher  *Mockpusher
+	metrics *Mockmetrics
+	log     *Mocklogger
+	clock   *Mockclock
+}
+
+func newTestPool(t *testing.T) (*Pool, *testMocks) {
+	t.Helper()
+	ctrl := gomock.NewController(t)
+	m := &testMocks{
+		lister:  NewMocklister(ctrl),
+		pusher:  NewMockpusher(ctrl),
+		metrics: NewMockmetrics(ctrl),
+		log:     NewMocklogger(ctrl),
+		clock:   NewMockclock(ctrl),
+	}
+	p := New(
+		Config{Workers: 1, QueueSize: 1, RequestTimeout: time.Second},
+		m.lister, m.pusher, m.metrics, m.log, m.clock,
+		&noopTicker{ch: make(chan time.Time, 1)}, nil,
+	)
+	return p, m
+}
 
 type noopTicker struct{ ch chan time.Time }
 
 func (t *noopTicker) C() <-chan time.Time { return t.ch }
 func (t *noopTicker) Stop()               {}
 
-type stubLister struct{}
-
-func (stubLister) ListStaleActive(context.Context, time.Duration, time.Time) ([]StaleTrip, error) {
-	return nil, nil
-}
-
-type stubPusher struct {
-	mu       sync.Mutex
-	calls    int
-	err      error
-	lastTrip uuid.UUID
-}
-
-func (p *stubPusher) RequestPosition(_ context.Context, _, tripID uuid.UUID) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.calls++
-	p.lastTrip = tripID
-	return p.err
-}
-
-func (p *stubPusher) callCount() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.calls
-}
-
-type stubMetrics struct {
-	mu         sync.Mutex
-	staleCheck []string
-}
-
-func (m *stubMetrics) StaleCheck(_ context.Context, result string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.staleCheck = append(m.staleCheck, result)
-}
-
-func (*stubMetrics) QueueSizeAdd(context.Context, int64)                    {}
-func (*stubMetrics) WorkersActiveAdd(context.Context, int64)                {}
-func (*stubMetrics) PositionRequestResult(context.Context, string, float64) {}
-
-func (m *stubMetrics) results() []string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	out := make([]string, len(m.staleCheck))
-	copy(out, m.staleCheck)
-	return out
-}
-
-type stubLogger struct{}
-
-func (stubLogger) InfoCtx(context.Context, string, ...any)  {}
-func (stubLogger) WarnCtx(context.Context, string, ...any)  {}
-func (stubLogger) ErrorCtx(context.Context, string, ...any) {}
-
-type stubClock struct{ now time.Time }
-
-func (c stubClock) Now() time.Time { return c.now }
-
-func newTestPool(push *stubPusher, m *stubMetrics) *Pool {
-	return New(
-		Config{Workers: 1, QueueSize: 1, RequestTimeout: time.Second},
-		stubLister{}, push, m, stubLogger{}, stubClock{now: time.Now()},
-		&noopTicker{ch: make(chan time.Time, 1)}, nil,
-	)
-}
-
 func TestEnqueue_Dedup(t *testing.T) {
-	m := &stubMetrics{}
-	p := newTestPool(&stubPusher{}, m)
+	p, m := newTestPool(t)
 	tripID, driverID := uuid.New(), uuid.New()
 
-	p.enqueue(context.Background(), StaleTrip{TripID: tripID, DriverID: driverID}, trace.Link{})
+	m.metrics.EXPECT().StaleCheck(gomock.Any(), resultQueued)
+	m.metrics.EXPECT().QueueSize(gomock.Any(), int64(1))
 	p.enqueue(context.Background(), StaleTrip{TripID: tripID, DriverID: driverID}, trace.Link{})
 
-	if got := m.results(); len(got) != 2 || got[0] != resultQueued || got[1] != resultDuplicate {
-		t.Errorf("StaleCheck results = %v, want [queued duplicate]", got)
-	}
+	m.metrics.EXPECT().StaleCheck(gomock.Any(), resultDuplicate)
+	p.enqueue(context.Background(), StaleTrip{TripID: tripID, DriverID: driverID}, trace.Link{})
+
 	if len(p.queue) != 1 {
 		t.Errorf("queue len = %d, want 1 (дубликат не должен был попасть в канал)", len(p.queue))
 	}
 }
 
 func TestEnqueue_QueueFull_Dropped(t *testing.T) {
-	m := &stubMetrics{}
-	p := newTestPool(&stubPusher{}, m) // QueueSize: 1
+	p, m := newTestPool(t) // QueueSize: 1
 	a, b := uuid.New(), uuid.New()
 
+	m.metrics.EXPECT().StaleCheck(gomock.Any(), resultQueued)
+	m.metrics.EXPECT().QueueSize(gomock.Any(), int64(1))
 	p.enqueue(context.Background(), StaleTrip{TripID: a, DriverID: uuid.New()}, trace.Link{})
+
+	m.metrics.EXPECT().StaleCheck(gomock.Any(), resultDropped)
+	m.metrics.EXPECT().PositionRequestDropped(gomock.Any())
+	m.log.EXPECT().WarnCtx(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any())
 	p.enqueue(context.Background(), StaleTrip{TripID: b, DriverID: uuid.New()}, trace.Link{})
 
-	if got := m.results(); len(got) != 2 || got[0] != resultQueued || got[1] != resultDropped {
-		t.Errorf("StaleCheck results = %v, want [queued dropped]", got)
-	}
 	if _, stillMarked := p.queued[b]; stillMarked {
 		t.Error("dropped trip should not stay marked as queued")
 	}
 }
 
 func TestProcess_CancelledBeforeDequeue_SkipsPush(t *testing.T) {
-	push := &stubPusher{}
-	p := newTestPool(push, &stubMetrics{})
+	p, m := newTestPool(t)
 	tripID, driverID := uuid.New(), uuid.New()
 
+	m.metrics.EXPECT().StaleCheck(gomock.Any(), resultQueued)
+	m.metrics.EXPECT().QueueSize(gomock.Any(), int64(1))
 	p.enqueue(context.Background(), StaleTrip{TripID: tripID, DriverID: driverID}, trace.Link{})
+	tsk := <-p.queue
+
 	p.Cancel(tripID)
 
-	p.process(context.Background(), task{tripID: tripID, driverID: driverID})
-
-	if push.callCount() != 0 {
-		t.Errorf("RequestPosition calls = %d, want 0 (cancelled before processing)", push.callCount())
-	}
+	p.process(context.Background(), tsk)
 }
 
 func TestProcess_NotCancelled_CallsPush(t *testing.T) {
-	push := &stubPusher{}
-	p := newTestPool(push, &stubMetrics{})
+	p, m := newTestPool(t)
 	tripID, driverID := uuid.New(), uuid.New()
 
+	m.metrics.EXPECT().StaleCheck(gomock.Any(), resultQueued)
+	m.metrics.EXPECT().QueueSize(gomock.Any(), int64(1))
 	p.enqueue(context.Background(), StaleTrip{TripID: tripID, DriverID: driverID}, trace.Link{})
-	p.process(context.Background(), task{tripID: tripID, driverID: driverID})
 
-	if push.callCount() != 1 || push.lastTrip != tripID {
-		t.Errorf("RequestPosition calls = %d, lastTrip = %s, want 1 call for %s", push.callCount(), push.lastTrip, tripID)
-	}
+	m.clock.EXPECT().Now().Return(time.Now()).AnyTimes()
+	m.metrics.EXPECT().WorkersActive(gomock.Any(), int64(1))
+	m.pusher.EXPECT().RequestPosition(gomock.Any(), driverID, tripID).Return(nil)
+	m.metrics.EXPECT().PositionRequestResult(gomock.Any(), resultSuccess, gomock.Any())
+	m.log.EXPECT().InfoCtx(gomock.Any(), "position request sent", gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any())
+	m.metrics.EXPECT().WorkersActive(gomock.Any(), int64(0))
+
+	p.process(context.Background(), <-p.queue)
+
 	if _, stillQueued := p.queued[tripID]; stillQueued {
 		t.Error("trip should be unmarked after processing")
 	}
 }
 
-func TestProcess_PushError_StillUnmarksTrip(t *testing.T) {
-	push := &stubPusher{err: errors.New("push service unavailable")}
-	p := newTestPool(push, &stubMetrics{})
+func TestProcess_OldGenerationIsSkippedAfterRequeue(t *testing.T) {
+	p, m := newTestPool(t)
 	tripID, driverID := uuid.New(), uuid.New()
 
-	p.enqueue(context.Background(), StaleTrip{TripID: tripID, DriverID: driverID}, trace.Link{})
-	p.process(context.Background(), task{tripID: tripID, driverID: driverID})
+	m.metrics.EXPECT().StaleCheck(gomock.Any(), resultQueued).Times(2)
+	m.metrics.EXPECT().QueueSize(gomock.Any(), gomock.Any()).Times(2)
 
-	if push.callCount() != 1 {
-		t.Errorf("RequestPosition calls = %d, want 1", push.callCount())
+	p.enqueue(context.Background(), StaleTrip{TripID: tripID, DriverID: driverID}, trace.Link{})
+	oldTask := <-p.queue // "взяли" воркером W1
+
+	p.Cancel(tripID) // пришла координата, но last_position_at не продвинула
+
+	p.enqueue(context.Background(), StaleTrip{TripID: tripID, DriverID: driverID}, trace.Link{})
+	newTask := <-p.queue // поездка снова устарела, поставили заново, "взяли" W2
+
+	if oldTask.seq == newTask.seq {
+		t.Fatalf("old and new tasks must have different seq, got %d == %d", oldTask.seq, newTask.seq)
 	}
+
+	p.process(context.Background(), oldTask)
+	if cur, ok := p.queued[tripID]; !ok || cur != newTask.seq {
+		t.Fatalf("processing the old (superseded) task must not touch the newer task's claim: queued[tripID] = %v, %v, want %d, true",
+			cur, ok, newTask.seq)
+	}
+
+	m.clock.EXPECT().Now().Return(time.Now()).AnyTimes()
+	m.metrics.EXPECT().WorkersActive(gomock.Any(), int64(1))
+	m.metrics.EXPECT().WorkersActive(gomock.Any(), int64(0))
+	m.pusher.EXPECT().RequestPosition(gomock.Any(), driverID, tripID).Return(nil)
+	m.metrics.EXPECT().PositionRequestResult(gomock.Any(), resultSuccess, gomock.Any())
+	m.log.EXPECT().InfoCtx(gomock.Any(), "position request sent", gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any())
+
+	p.process(context.Background(), newTask)
+	if _, stillQueued := p.queued[tripID]; stillQueued {
+		t.Error("new task's own completion should have cleared its own claim")
+	}
+}
+
+func TestProcess_PushError_StillUnmarksTrip(t *testing.T) {
+	p, m := newTestPool(t)
+	tripID, driverID := uuid.New(), uuid.New()
+
+	m.metrics.EXPECT().StaleCheck(gomock.Any(), resultQueued)
+	m.metrics.EXPECT().QueueSize(gomock.Any(), int64(1))
+	p.enqueue(context.Background(), StaleTrip{TripID: tripID, DriverID: driverID}, trace.Link{})
+
+	pushErr := errors.New("push service unavailable")
+	m.clock.EXPECT().Now().Return(time.Now()).AnyTimes()
+	m.metrics.EXPECT().WorkersActive(gomock.Any(), int64(1))
+	m.pusher.EXPECT().RequestPosition(gomock.Any(), driverID, tripID).Return(pushErr)
+	m.metrics.EXPECT().PositionRequestResult(gomock.Any(), resultError, gomock.Any())
+	m.log.EXPECT().WarnCtx(gomock.Any(), "push service request failed", gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any())
+	m.metrics.EXPECT().WorkersActive(gomock.Any(), int64(0))
+
+	p.process(context.Background(), <-p.queue)
+
 	if _, stillQueued := p.queued[tripID]; stillQueued {
 		t.Error("trip should be unmarked even after a failed push, so it can be retried on a later tick")
 	}

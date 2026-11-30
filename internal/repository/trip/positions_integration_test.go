@@ -54,6 +54,14 @@ func TestRepository_AdvanceLastPositionAt_SetsOnFirstCall(t *testing.T) {
 	if got := lastPositionAt(t, ctx, pool, tr.ID); got == nil || !got.Equal(recordedAt) {
 		t.Errorf("last_position_at = %v, want %v", got, recordedAt)
 	}
+
+	fromGet, err := repo.GetByID(ctx, tr.ID)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	if fromGet.LastPositionAt == nil || !fromGet.LastPositionAt.Equal(recordedAt) {
+		t.Errorf("GetByID().LastPositionAt = %v, want %v", fromGet.LastPositionAt, recordedAt)
+	}
 }
 
 func TestRepository_AdvanceLastPositionAt_IgnoresOlderTimestamp(t *testing.T) {
@@ -118,14 +126,12 @@ func TestRepository_ListStaleActive(t *testing.T) {
 
 	now := time.Now().UTC().Truncate(time.Microsecond)
 
-	// Молчит дольше всех: started_at 10 минут назад, координат не было.
 	oldest := newTrip(uuid.New())
 	oldest.StartedAt = now.Add(-10 * time.Minute)
 	if err := repo.Save(ctx, oldest); err != nil {
 		t.Fatalf("save oldest: %v", err)
 	}
 
-	// Молчит 5 минут (была координата 5 минут назад).
 	middle := newTrip(uuid.New())
 	middle.StartedAt = now.Add(-20 * time.Minute)
 	if err := repo.Save(ctx, middle); err != nil {
@@ -135,7 +141,6 @@ func TestRepository_ListStaleActive(t *testing.T) {
 		t.Fatalf("advance middle: %v", err)
 	}
 
-	// Свежая: координата была только что — не должна попасть в выборку.
 	fresh := newTrip(uuid.New())
 	if err := repo.Save(ctx, fresh); err != nil {
 		t.Fatalf("save fresh: %v", err)
@@ -144,8 +149,6 @@ func TestRepository_ListStaleActive(t *testing.T) {
 		t.Fatalf("advance fresh: %v", err)
 	}
 
-	// Завершённая поездка молчит дольше всех, но активной уже не является —
-	// не должна попасть в выборку, несмотря на то что COALESCE(...) < threshold.
 	completed := newTrip(uuid.New())
 	completed.StartedAt = now.Add(-time.Hour)
 	if err := repo.Save(ctx, completed); err != nil {

@@ -26,8 +26,8 @@ func (p *PositionMetrics) PositionSaved(ctx context.Context) {
 
 type WorkerMetrics struct {
 	staleChecks   metric.Int64Counter
-	queueSize     metric.Int64UpDownCounter
-	workersActive metric.Int64UpDownCounter
+	queueSize     metric.Int64Gauge
+	workersActive metric.Int64Gauge
 	requests      metric.Int64Counter
 	duration      metric.Float64Histogram
 }
@@ -38,18 +38,18 @@ func NewWorkerMetrics(m metric.Meter) (*WorkerMetrics, error) {
 	if err != nil {
 		return nil, err
 	}
-	queueSize, err := m.Int64UpDownCounter("tripgo.position_requests.queue.size",
+	queueSize, err := m.Int64Gauge("tripgo.position_requests.queue.size",
 		metric.WithDescription("Current number of position requests waiting in the queue"))
 	if err != nil {
 		return nil, err
 	}
-	workersActive, err := m.Int64UpDownCounter("tripgo.position_requests.workers.active",
+	workersActive, err := m.Int64Gauge("tripgo.position_requests.workers.active",
 		metric.WithDescription("Number of workers currently calling the Push Service"))
 	if err != nil {
 		return nil, err
 	}
 	requests, err := m.Int64Counter("tripgo.position_requests",
-		metric.WithDescription("Outcome of each position request sent to the Push Service"))
+		metric.WithDescription("Outcome of each position request: success, error or dropped (queue was full)"))
 	if err != nil {
 		return nil, err
 	}
@@ -72,15 +72,19 @@ func (w *WorkerMetrics) StaleCheck(ctx context.Context, result string) {
 	w.staleChecks.Add(ctx, 1, metric.WithAttributes(attribute.String("result", result)))
 }
 
-func (w *WorkerMetrics) QueueSizeAdd(ctx context.Context, delta int64) {
-	w.queueSize.Add(ctx, delta)
+func (w *WorkerMetrics) QueueSize(ctx context.Context, value int64) {
+	w.queueSize.Record(ctx, value)
 }
 
-func (w *WorkerMetrics) WorkersActiveAdd(ctx context.Context, delta int64) {
-	w.workersActive.Add(ctx, delta)
+func (w *WorkerMetrics) WorkersActive(ctx context.Context, value int64) {
+	w.workersActive.Record(ctx, value)
 }
 
 func (w *WorkerMetrics) PositionRequestResult(ctx context.Context, result string, seconds float64) {
 	w.requests.Add(ctx, 1, metric.WithAttributes(attribute.String("result", result)))
 	w.duration.Record(ctx, seconds, metric.WithAttributes(attribute.String("result", result)))
+}
+
+func (w *WorkerMetrics) PositionRequestDropped(ctx context.Context) {
+	w.requests.Add(ctx, 1, metric.WithAttributes(attribute.String("result", "dropped")))
 }
