@@ -56,12 +56,10 @@ import (
 type Container struct {
 	server     *stdhttp.Server
 	grpcServer *grpc.Server
-	grpcLis    net.Listener
 	pool       *pgxpool.Pool
 	telemetry  *telemetry.Telemetry
 	workers    *workerpositions.Pool
 	pushConn   *grpc.ClientConn
-	pushClient *pushgw.Gateway
 
 	producerClient *kafka.Producer
 	consumer       *kafka.Consumer
@@ -245,7 +243,7 @@ func New(ctx context.Context, cfg *config.Config) (*Container, error) {
 
 	go func() {
 		if err := grpcServer.Serve(grpcLis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
-			log.ErrorCtx(context.Background(), "grpc server stopped", "err", err)
+			log.ErrorCtx(consumerCtx, "grpc server stopped", "err", err)
 		}
 	}()
 
@@ -259,12 +257,10 @@ func New(ctx context.Context, cfg *config.Config) (*Container, error) {
 			IdleTimeout:       cfg.HTTPIdleTimeout,
 		},
 		grpcServer:     grpcServer,
-		grpcLis:        grpcLis,
 		pool:           pool,
 		telemetry:      tm,
 		workers:        workerPool,
 		pushConn:       pushConn,
-		pushClient:     pushClient,
 		producerClient: producer,
 		consumer:       consumer,
 		lagGauge:       lagGauge,
