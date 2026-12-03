@@ -2,99 +2,120 @@ package push_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
-	"github.com/S-F-I-N-K-S/template/internal/gateway/push"
+	. "github.com/S-F-I-N-K-S/template/internal/gateway/push"
+	pushv1 "github.com/S-F-I-N-K-S/template/internal/generated/push/v1"
 )
 
-func TestRequestPosition_Accepted(t *testing.T) {
-	var gotBody map[string]any
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/push" || r.Method != http.MethodPost {
-			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
-		}
-		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
-			t.Fatalf("decode body: %v", err)
-		}
-		w.WriteHeader(http.StatusAccepted)
-	}))
-	defer srv.Close()
+type stubClient struct {
+	resp *pushv1.SendPushResponse
+	err  error
 
-	g := push.New(srv.URL, time.Second, nil)
+	gotReq *pushv1.SendPushRequest
+}
+
+func (s *stubClient) SendPush(_ context.Context, in *pushv1.SendPushRequest, _ ...grpc.CallOption) (*pushv1.SendPushResponse, error) {
+	s.gotReq = in
+	if s.err != nil {
+		return nil, s.err
+	}
+	return s.resp, nil
+}
+
+type noopMetrics struct{ results []string }
+
+func (m *noopMetrics) PushRequested(_ context.Context, result string) {
+	m.results = append(m.results, result)
+}
+
+type noopLogger struct{}
+
+func (noopLogger) ErrorCtx(context.Context, string, ...any) {}
+
+func TestRequestPosition_Success(t *testing.T) {
 	driverID, tripID := uuid.New(), uuid.New()
-	if err := g.RequestPosition(context.Background(), driverID, tripID); err != nil {
-		t.Fatalf("RequestPosition: %v", err)
+	cl := &stubClient{resp: &pushv1.SendPushResponse{MessageId: "m1"}}
+	m := &noopMetrics{}
+
+	gw := New(cl, time.Second, nil, m, noopLogger{})
+	if err := gw.RequestPosition(context.Background(), driverID, tripID); err != nil {
+		t.Fatalf("RequestPosition() = %v, want nil", err)
 	}
 
-	if gotBody["recipient_id"] != driverID.String() {
-		t.Errorf("recipient_id = %v, want %s", gotBody["recipient_id"], driverID)
+	if cl.gotReq.GetRecipientId() != driverID.String() {
+		t.Errorf("RecipientId = %q, want %q", cl.gotReq.GetRecipientId(), driverID.String())
 	}
-	if gotBody["kind"] != "REQUEST_POSITION" {
-		t.Errorf("kind = %v, want REQUEST_POSITION", gotBody["kind"])
+	if cl.gotReq.GetKind() != pushv1.PushKind_PUSH_KIND_REQUEST_POSITION {
+		t.Errorf("Kind = %v, want PUSH_KIND_REQUEST_POSITION", cl.gotReq.GetKind())
 	}
-	data, _ := gotBody["data"].(map[string]any)
-	if data["trip_id"] != tripID.String() {
-		t.Errorf("data.trip_id = %v, want %s", data["trip_id"], tripID)
+	if cl.gotReq.GetData()["trip_id"] != tripID.String() {
+		t.Errorf("Data[trip_id] = %q, want %q", cl.gotReq.GetData()["trip_id"], tripID.String())
+	}
+	if len(m.results) != 1 || m.results[0] != "success" {
+		t.Errorf("metrics results = %v, want [success]", m.results)
 	}
 }
 
-func TestRequestPosition_ServerError_IsUnavailable(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer srv.Close()
+func TestRequestPosition_Unavailable(t *testing.T) {
+	cl := &stubClient{err: status.Error(codes.Unavailable, "down")}
+	m := &noopMetrics{}
 
-	g := push.New(srv.URL, time.Second, nil)
-	err := g.RequestPosition(context.Background(), uuid.New(), uuid.New())
-	if !errors.Is(err, push.ErrUnavailable) {
+	gw := New(cl, time.Second, nil, m, noopLogger{})
+	err := gw.RequestPosition(context.Background(), uuid.New(), uuid.New())
+	if !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("err = %v, want ErrUnavailable", err)
 	}
-}
-
-func TestRequestPosition_TooManyRequests_IsUnavailable(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusTooManyRequests)
-	}))
-	defer srv.Close()
-
-	g := push.New(srv.URL, time.Second, nil)
-	err := g.RequestPosition(context.Background(), uuid.New(), uuid.New())
-	if !errors.Is(err, push.ErrUnavailable) {
-		t.Fatalf("err = %v, want ErrUnavailable", err)
+	if len(m.results) != 1 || m.results[0] != "unavailable" {
+		t.Errorf("metrics results = %v, want [unavailable]", m.results)
 	}
 }
 
-func TestRequestPosition_BadRequest_IsRejected(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadRequest)
-	}))
-	defer srv.Close()
+func TestRequestPosition_DeadlineExceeded(t *testing.T) {
+	cl := &stubClient{err: status.Error(codes.DeadlineExceeded, "timeout")}
+	m := &noopMetrics{}
 
-	g := push.New(srv.URL, time.Second, nil)
-	err := g.RequestPosition(context.Background(), uuid.New(), uuid.New())
-	if !errors.Is(err, push.ErrRejected) {
+	gw := New(cl, time.Second, nil, m, noopLogger{})
+	err := gw.RequestPosition(context.Background(), uuid.New(), uuid.New())
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("err = %v, want ErrUnavailable", err)
+	}
+	if len(m.results) != 1 || m.results[0] != "deadline_exceeded" {
+		t.Errorf("metrics results = %v, want [deadline_exceeded]", m.results)
+	}
+}
+
+func TestRequestPosition_ResourceExhausted(t *testing.T) {
+	cl := &stubClient{err: status.Error(codes.ResourceExhausted, "busy")}
+	m := &noopMetrics{}
+
+	gw := New(cl, time.Second, nil, m, noopLogger{})
+	err := gw.RequestPosition(context.Background(), uuid.New(), uuid.New())
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("err = %v, want ErrUnavailable", err)
+	}
+	if len(m.results) != 1 || m.results[0] != "resource_exhausted" {
+		t.Errorf("metrics results = %v, want [resource_exhausted]", m.results)
+	}
+}
+
+func TestRequestPosition_Rejected(t *testing.T) {
+	cl := &stubClient{err: status.Error(codes.InvalidArgument, "bad request")}
+	m := &noopMetrics{}
+
+	gw := New(cl, time.Second, nil, m, noopLogger{})
+	err := gw.RequestPosition(context.Background(), uuid.New(), uuid.New())
+	if !errors.Is(err, ErrRejected) {
 		t.Fatalf("err = %v, want ErrRejected", err)
 	}
-}
-
-func TestRequestPosition_Timeout(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(50 * time.Millisecond)
-		w.WriteHeader(http.StatusAccepted)
-	}))
-	defer srv.Close()
-
-	g := push.New(srv.URL, 5*time.Millisecond, nil)
-	err := g.RequestPosition(context.Background(), uuid.New(), uuid.New())
-	if !errors.Is(err, push.ErrUnavailable) {
-		t.Fatalf("err = %v, want ErrUnavailable (timeout)", err)
+	if len(m.results) != 1 || m.results[0] != "rejected" {
+		t.Errorf("metrics results = %v, want [rejected]", m.results)
 	}
-	g.Close()
 }
