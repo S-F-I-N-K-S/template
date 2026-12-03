@@ -317,7 +317,7 @@ func (c *Container) Shutdown(ctx context.Context) error {
 	c.lagGauge.Close()
 	c.producerClient.Close()
 
-	c.pushClient.Close()
+	c.pushConn.Close()
 	if err := c.pushConn.Close(); err != nil {
 		errs = append(errs, err)
 	}
