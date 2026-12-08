@@ -1,13 +1,9 @@
 package push
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"time"
 
 	"github.com/google/uuid"
@@ -15,42 +11,44 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
-)
+	grpccodes "google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
-const kindRequestPosition = "REQUEST_POSITION"
+	pushv1 "github.com/S-F-I-N-K-S/template/internal/generated/push/v1"
+)
 
 var (
 	ErrUnavailable = errors.New("push service unavailable")
 	ErrRejected    = errors.New("push service rejected request")
 )
 
-type pushRequest struct {
-	RequestID   string            `json:"request_id"`
-	RecipientID uuid.UUID         `json:"recipient_id"`
-	Kind        string            `json:"kind"`
-	Data        map[string]string `json:"data,omitempty"`
+type logger interface {
+	ErrorCtx(ctx context.Context, msg string, args ...any)
+}
+
+type metrics interface {
+	PushRequested(ctx context.Context, result string)
 }
 
 type Gateway struct {
-	client  *http.Client
-	baseURL string
-	tracer  trace.Tracer
+	client         pushv1.PushServiceClient
+	requestTimeout time.Duration
+	tracer         trace.Tracer
+	m              metrics
+	log            logger
 }
 
-func New(baseURL string, timeout time.Duration, tracer trace.Tracer) *Gateway {
+func New(client pushv1.PushServiceClient, requestTimeout time.Duration, tracer trace.Tracer, m metrics, log logger) *Gateway {
 	if tracer == nil {
 		tracer = noop.NewTracerProvider().Tracer("push")
 	}
-	return &Gateway{
-		client: &http.Client{
-			Timeout: timeout,
-		},
-		baseURL: baseURL,
-		tracer:  tracer,
-	}
+	return &Gateway{client: client, requestTimeout: requestTimeout, tracer: tracer, m: m, log: log}
 }
 
 func (g *Gateway) RequestPosition(ctx context.Context, driverID, tripID uuid.UUID) error {
+	ctx, cancel := context.WithTimeout(ctx, g.requestTimeout)
+	defer cancel()
+
 	ctx, span := g.tracer.Start(ctx, "push.request_position", trace.WithSpanKind(trace.SpanKindClient))
 	defer span.End()
 	span.SetAttributes(
@@ -67,40 +65,34 @@ func (g *Gateway) RequestPosition(ctx context.Context, driverID, tripID uuid.UUI
 }
 
 func (g *Gateway) doRequest(ctx context.Context, driverID, tripID uuid.UUID) error {
-	body, err := json.Marshal(pushRequest{
-		RequestID:   uuid.NewString(),
-		RecipientID: driverID,
-		Kind:        kindRequestPosition,
+	_, err := g.client.SendPush(ctx, &pushv1.SendPushRequest{
+		RequestId:   uuid.NewString(),
+		RecipientId: driverID.String(),
+		Kind:        pushv1.PushKind_PUSH_KIND_REQUEST_POSITION,
 		Data:        map[string]string{"trip_id": tripID.String()},
 	})
-	if err != nil {
-		return fmt.Errorf("marshal push request: %w", err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.baseURL+"/api/v1/push", bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("build push request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := g.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrUnavailable, err)
-	}
-	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
-
-	switch {
-	case resp.StatusCode == http.StatusAccepted:
+	if err == nil {
+		g.m.PushRequested(ctx, "success")
 		return nil
-	case resp.StatusCode == http.StatusTooManyRequests, resp.StatusCode >= http.StatusInternalServerError:
-		return fmt.Errorf("%w: status %d", ErrUnavailable, resp.StatusCode)
-	case resp.StatusCode >= http.StatusBadRequest:
-		return fmt.Errorf("%w: status %d", ErrRejected, resp.StatusCode)
-	default:
-		return fmt.Errorf("push service: unexpected status %d", resp.StatusCode)
 	}
-}
 
-func (g *Gateway) Close() {
-	g.client.CloseIdleConnections()
+	code := status.Code(err)
+	switch code {
+	case grpccodes.Unavailable:
+		g.m.PushRequested(ctx, "unavailable")
+		g.log.ErrorCtx(ctx, "push service unavailable", "driver_id", driverID, "trip_id", tripID, "err", err)
+		return fmt.Errorf("%w: %w", ErrUnavailable, err)
+	case grpccodes.DeadlineExceeded:
+		g.m.PushRequested(ctx, "deadline_exceeded")
+		g.log.ErrorCtx(ctx, "push service call timed out", "driver_id", driverID, "trip_id", tripID, "err", err)
+		return fmt.Errorf("%w: %w", ErrUnavailable, err)
+	case grpccodes.ResourceExhausted:
+		g.m.PushRequested(ctx, "resource_exhausted")
+		g.log.ErrorCtx(ctx, "push service resource exhausted", "driver_id", driverID, "trip_id", tripID, "err", err)
+		return fmt.Errorf("%w: %w", ErrUnavailable, err)
+	default:
+		g.m.PushRequested(ctx, "rejected")
+		g.log.ErrorCtx(ctx, "push service rejected request", "driver_id", driverID, "trip_id", tripID, "err", err)
+		return fmt.Errorf("%w: %w", ErrRejected, err)
+	}
 }

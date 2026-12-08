@@ -23,7 +23,10 @@ type (
 	}
 	clock   interface{ Now() time.Time }
 	metrics interface{ TripCompleted(ctx context.Context) }
-	logger  interface {
+	events  interface {
+		TripCompleted(ctx context.Context, t domaintrip.Trip)
+	}
+	logger interface {
 		InfoCtx(ctx context.Context, msg string, args ...any)
 		ErrorCtx(ctx context.Context, msg string, args ...any)
 	}

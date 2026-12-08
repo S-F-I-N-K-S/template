@@ -1,11 +1,13 @@
 # TripGo — Trip Service
 
-Сервис поездок для лабораторных работ 1–3 курса «Разработка микросервисов на
-Go». Принимает HTTP-запросы на создание, получение и завершение поездки,
-сохранение и чтение координат маршрута, хранит данные в PostgreSQL. Отдельный
-компонент (`internal/worker/positions`) опрашивает через Push Service
-поездки, от которых давно не было координат — подробности в разделе
-«Опрос устаревших поездок» ниже.
+Сервис поездок: принимает запросы на создание, получение и завершение
+поездки, сохранение и чтение координат маршрута, хранит данные в
+PostgreSQL. Два равноправных транспорта — HTTP и gRPC — работают поверх
+одного и того же набора сценариев (`internal/usecase`). Отдельный компонент
+(`internal/worker/positions`) опрашивает через Push Service поездки, от
+которых давно не было координат — подробности в разделе «Опрос устаревших
+поездок» ниже. Публикация и чтение событий о поездках идут через Kafka —
+подробности в разделе «Kafka» ниже.
 
 ## Запуск
 
@@ -19,12 +21,11 @@ Go». Принимает HTTP-запросы на создание, получе
    tripgoctl connect
 ```
 
-   Эта команда сгенерирует `.env` в корне репозитория с актуальным адресом
-   PostgreSQL, PUSH_HTTP_URL и настройками OpenTelemetry — используйте его,
-   а не `.env.example`. Окружение ЛР3 включает компоненты `postgres`,
-   `observability` и `push` (см. `environment.toml`) — последний поднимает
-   заглушку Push Service, в которую ходит `internal/gateway/push`; ссылки на
-   Jaeger и Grafana печатает `tripgoctl connect`.
+   Эта команда сгенерирует `.env` в корне репозитория с актуальными адресами
+   PostgreSQL, Push Service, Kafka/Redpanda и настройками OpenTelemetry —
+   используйте его, а не `.env.example`. Состав окружения — в
+   `environment.toml`; `tripgoctl connect` печатает ссылки на Jaeger и
+   Grafana.
 
 2. Накатить миграции:
 
@@ -38,9 +39,10 @@ Go». Принимает HTTP-запросы на создание, получе
    make run
 ```
 
-   Сервис слушает `HTTP_ADDR` (по умолчанию `:8080`).
+   HTTP слушает `HTTP_ADDR` (по умолчанию `:8080`), gRPC — `GRPC_ADDR`
+   (по умолчанию `:9091`).
 
-4. Проверить:
+4. Проверить HTTP:
 
 ```bash
    curl -sS localhost:8080/health
@@ -62,13 +64,23 @@ Go». Принимает HTTP-запросы на создание, получе
    curl -sS "localhost:8080/api/v1/trips/$TRIP_ID/positions" | jq
 ```
 
+   Проверить gRPC:
+
+```bash
+   grpcurl -plaintext localhost:9091 list
+   grpcurl -plaintext localhost:9091 grpc.health.v1.Health/Check
+   grpcurl -plaintext -d '{"user_id":"...","driver_id":"...","start_point":{...},"end_point":{...},"price":1000}' \
+     localhost:9091 tripgo.trip.v1.TripService/CreateTrip
+```
+
 ## Makefile
 
 `.env` подхватывается автоматически (`-include .env` + `export`).
 
 | Цель | Что делает |
 |---|---|
-| `make generate` | генерирует типы и серверный интерфейс из `contracts/openapi/trip-service.openapi.yaml`, затем `go generate ./...` (моки) |
+| `make generate` | генерирует типы и серверный интерфейс из `contracts/openapi/trip-service.openapi.yaml`, protobuf/gRPC-код из `contracts/proto` (`generate-proto`), затем `go generate ./...` (моки) |
+| `make generate-proto` | только protobuf/gRPC-код (`protoc-gen-go`, `protoc-gen-go-grpc` ставятся локально в `./bin`) |
 | `make migrate` | накатывает миграции (алиас `migrate-up`) |
 | `make migrate-down` | откатывает последнюю миграцию |
 | `make migrate-status` | статус миграций |
@@ -83,8 +95,9 @@ Go». Принимает HTTP-запросы на создание, получе
 | Переменная | Обязательна | По умолчанию | Что означает |
 |---|---|---|---|
 | `HTTP_ADDR` | нет | `:8080` | адрес, на котором слушает HTTP-сервер |
+| `GRPC_ADDR` | нет | `:9091` | адрес, на котором слушает gRPC-сервер |
 | `LOG_LEVEL` | нет | `info` | уровень логирования (`debug`, `info`, `warn`, `error`); неверное значение — ошибка старта |
-| `SHUTDOWN_TIMEOUT` | да | — | сколько ждать активные запросы при graceful shutdown |
+| `SHUTDOWN_TIMEOUT` | да | — | сколько ждать активные запросы/фоновые процессы при graceful shutdown |
 | `HTTP_READ_TIMEOUT` | нет | `5s` | таймаут чтения запроса |
 | `HTTP_READ_HEADER_TIMEOUT` | нет | `3s` | таймаут чтения заголовков |
 | `HTTP_WRITE_TIMEOUT` | нет | `10s` | таймаут записи ответа |
@@ -105,8 +118,88 @@ Go». Принимает HTTP-запросы на создание, получе
 | `POSITION_STALE_AFTER` | нет | `60s` | после какого простоя без координат поездка считается устаревшей |
 | `POSITION_WORKERS` | нет | `4` | число воркеров, опрашивающих Push Service |
 | `POSITION_QUEUE_SIZE` | нет | `100` | размер буфера очереди опроса |
-| `PUSH_HTTP_URL` | да | — | адрес Push Service, подставляется `tripgoctl` |
+| `PUSH_GRPC_ADDR` | да | — | адрес Push Service (gRPC), подставляется `tripgoctl` |
 | `PUSH_REQUEST_TIMEOUT` | нет | `1s` | таймаут одного запроса к Push Service (без ретраев) |
+| `BROKER_BROKERS` | да | — | список брокеров Kafka/Redpanda через запятую |
+| `TRIP_EVENTS_TOPIC` | нет | `trip.events.v1` | топик для `TripCompletedEvent` |
+| `TRIP_COMMANDS_TOPIC` | нет | `trip.commands.v1` | топик с командами на создание поездки |
+| `TRIP_COMMANDS_DLQ_TOPIC` | нет | `trip.commands.v1.dlq` | DLQ для `trip.commands.v1` |
+| `CONSUMER_GROUP` | нет | `trip-service` | consumer-группа для `trip.commands.v1` |
+| `CONSUMER_LAG_INTERVAL` | нет | `15s` | период пересчёта метрики лага консьюмера |
+
+## gRPC
+
+Второй транспорт поверх тех же usecase, что и HTTP (`tripgo.trip.v1.TripService`,
+`contracts/proto/trip/v1/trip_service.proto`): `CreateTrip`, `GetTrip`,
+`FinishTrip`, `AddPosition`, `ListPositions`. `ListPositions` дополнительно
+поддерживает `from`/`to`/`limit` — фильтрация сделана на транспортном уровне
+(`internal/grpc/trip/listpositions`), сам usecase не знает ни про HTTP, ни про
+gRPC.
+
+Ошибки маппятся в gRPC-коды в одном месте, `internal/grpc/grpcerror`:
+
+| Ошибка домена | gRPC код |
+|---|---|
+| `ValidationError` | `INVALID_ARGUMENT` |
+| `ErrTripNotFound` | `NOT_FOUND` |
+| `ErrTripCompleted` (повторный finish/position на завершённой поездке) | `FAILED_PRECONDITION` |
+| `ErrDriverBusy` (конфликт — активная поездка у водителя) | `ALREADY_EXISTS` |
+| что угодно ещё | `INTERNAL` (текст наружу не уходит, только в лог) |
+
+Health (`grpc.health.v1.Health`) и server reflection включены — команды для
+проверки см. в разделе «Запуск» выше.
+
+### Push-гейтвей
+
+`internal/gateway/push` — gRPC-клиент к Push Service (`RequestPosition`),
+одно соединение на всё время жизни процесса. `UNAVAILABLE`/
+`DEADLINE_EXCEEDED`/`RESOURCE_EXHAUSTED` трактуются как «сервис недоступен»
+(`ErrUnavailable`), остальное — как «запрос отклонён» (`ErrRejected`); коды
+различаются в логах и метрике `tripgo.push.requested{result}`.
+
+## Kafka: события и команды
+
+### `trip.events.v1` — `TripCompletedEvent`
+
+Публикуется из `usecase/trip/finish` (`internal/events`), **после** коммита
+транзакции — то есть только за реально завершённую поездку. Ключ — `trip_id`.
+Ошибка публикации не возвращается клиенту (ни HTTP, ни gRPC): логируется,
+считается в `tripgo.events.published{result}` и на этом всё.
+
+**Честно о гарантиях.** Это не exactly-once и даже не гарантированное
+at-least-once: если процесс упадёт между коммитом транзакции и вызовом
+`Producer.Publish`, либо сама публикация не удастся, событие потеряется
+безвозвратно — повторной отправки нет. Закрывает это transactional outbox
+(класть событие в БД в той же транзакции, что и финиш поездки, и публиковать
+отдельным процессом) — это следующий шаг, которого пока нет.
+
+### `trip.commands.v1` → поездка
+
+`internal/consumer/tripcommands` читает команды на создание поездки и
+переиспользует тот же `usecase/trip/create`, которым пользуется HTTP и
+gRPC — никакой отдельной копии бизнес-логики. Ключ — `driver_id`: команды
+одного водителя всегда попадают в одну партицию и обрабатываются по порядку
+одним консьюмером, это и делает безопасной простую схему идемпотентности
+ниже.
+
+**Идемпотентность.** Таблица `processed_commands` (`command_id → trip_id`) —
+инбокс. В одной транзакции с созданием поездки: если `command_id` уже
+встречался — поездка не создаётся повторно (`result=duplicate`); если нет —
+создаём поездку и тут же фиксируем `command_id` за ней.
+
+**Обработка ошибок.** Ретраев нет: любая ошибка (невалидный JSON, отсутствие
+`command_id`, конфликт — водитель уже занят другой поездкой, любая другая
+ошибка) отправляет исходное сообщение в `trip.commands.v1.dlq` as-is, плюс
+заголовки `dlq.reason`, `dlq.error`, `dlq.original_topic/partition/offset`,
+`dlq.occurred_at`. Оффсет коммитится вручную и только после того, как
+сообщение обработано **или** успешно уехало в DLQ — иначе оно не теряется и
+придёт повторно. Партиции обрабатываются независимо (горутина на партицию в
+каждой пачке), внутри одной партиции — строго по порядку. При остановке
+сервиса текущее сообщение дорабатывается, новые из уже полученной пачки — нет.
+
+Метрики: `tripgo.commands.consumed{result}` (`created`/`duplicate`/`conflict`/
+`invalid`/`error`), `tripgo.commands.consumer_lag` (сумма лага по партициям,
+через `kadm`, раз в `CONSUMER_LAG_INTERVAL`).
 
 ## Решения
 
@@ -128,7 +221,9 @@ Go». Принимает HTTP-запросы на создание, получе
 - открывает транзакцию (`BeginTx` с `IsoLevel: ReadCommitted`) и кладёт её в
   контекст под приватным ключом;
 - вызывает `fn` с этим контекстом; вложенный вызов `Do` находит транзакцию в
-  контексте и переиспользует её, не открывая вторую;
+  контексте и переиспользует её, не открывая вторую — это используют, в
+  частности, `tripcommands`-консьюмер и `usecase/trip/create`, вызываемый
+  из него;
 - `fn` вернула `nil` → `COMMIT`; вернула ошибку → `ROLLBACK`, ошибка
   пробрасывается вызывающему; паника → `ROLLBACK`, паника пробрасывается
   дальше;
@@ -137,9 +232,10 @@ Go». Принимает HTTP-запросы на создание, получе
   контексте — работают через неё, нет — через пул напрямую. Транзакция не
   передаётся аргументом метода репозитория, бизнес-код про `pgx` не знает.
 
-Создание поездки (usecase `internal/usecase/trip/create`) выполняется одним `Do`: `INSERT`
-в `trips` и `INSERT` в `trip_status_history`. Проверено вручную: если уронить
-второй `INSERT`, откатывается и первый — в `trips` ничего не остаётся.
+Создание поездки (usecase `internal/usecase/trip/create`) выполняется одним
+`Do`: `INSERT` в `trips` и `INSERT` в `trip_status_history`. Проверено
+вручную: если уронить второй `INSERT`, откатывается и первый — в `trips`
+ничего не остаётся.
 
 ### Запрет двух активных поездок у одного водителя
 
@@ -153,12 +249,11 @@ CREATE UNIQUE INDEX trips_one_active_per_driver_idx
 
 Нарушение уникальности при конкурентной вставке возвращает код ошибки
 PostgreSQL `23505`, который `Repository.Save` превращает в доменную
-ошибку `trip.ErrDriverBusy` → HTTP `409 driver_busy`. При 20 параллельных
-попытках создать поездку одному водителю ровно одна получает `201`, остальные
-— `409`.
+ошибку `trip.ErrDriverBusy` → HTTP `409 driver_busy` / gRPC `ALREADY_EXISTS`.
+При 20 параллельных попытках создать поездку одному водителю ровно одна
+получает успех, остальные — конфликт.
 
 ### Защита от гонки при завершении поездки
-
 
 `Finish` использует условный `UPDATE`:
 
@@ -169,10 +264,10 @@ WHERE id = $2 AND status = 'active';
 
 Если `RowsAffected() == 0`, это либо «поездки нет», либо «уже завершена» — эти
 случаи различаются дополнительным чтением по `id`, чтобы вернуть правильный
-код (`404 trip_not_found` или `409 trip_completed`). При двух конкурентных
+код (`404`/`NOT_FOUND` или `409`/`FAILED_PRECONDITION`). При двух конкурентных
 `finish` только один запрос находит строку в статусе `active` и обновляет её
 (PostgreSQL держит блокировку строки и переоценивает `WHERE` после её
-получения); второй видит 0 затронутых строк и получает `409`. `finished_at`
+получения); второй видит 0 затронутых строк и получает конфликт. `finished_at`
 не перезаписывается.
 
 ### Сохранение координаты: атомарность и устойчивость к опозданиям
@@ -193,11 +288,11 @@ WHERE id = $1 AND status = 'active';
 
 Это условный `UPDATE` того же вида, что и у `Finish`: `WHERE status = 'active'`
 за один запрос отличает «поездки нет» от «поездка завершена» (0 затронутых
-строк → дополнительное чтение по `id`, как в `Finish`, различает `404` и
-`409`), а сравнение времени — `CASE WHEN ... < $2` — сделано в самом запросе,
-а не чтением значения в Go с последующей записью. Поэтому опоздавшая
-координата, пришедшая позже уже сохранённой свежей, не может «состарить»
-поездку: проверено интеграционным тестом
+строк → дополнительное чтение по `id`, как в `Finish`, различает коды), а
+сравнение времени — `CASE WHEN ... < $2` — сделано в самом запросе, а не
+чтением значения в Go с последующей записью. Поэтому опоздавшая координата,
+пришедшая позже уже сохранённой свежей, не может «состарить» поездку:
+проверено интеграционным тестом
 (`TestRepository_AdvanceLastPositionAt_IgnoresOlderTimestamp`). `UPDATE`
 удерживает блокировку строки `trips` до конца транзакции, поэтому
 конкурентный `Finish` той же поездки ждёт её коммита — `INSERT` в
@@ -221,23 +316,22 @@ Service) объявлены в его `contract.go`, конкретные реа
   → dedup-структура (map + mutex): уже в очереди/обработке? — да: duplicate
   → очередь (буферизованный канал, POSITION_QUEUE_SIZE)          — полна: dropped
   → POSITION_WORKERS воркеров разбирают очередь
-  → gateway/push → Push Service (HTTP, 1 попытка, свой PUSH_REQUEST_TIMEOUT)
+  → gateway/push → Push Service (gRPC, 1 попытка, свой PUSH_REQUEST_TIMEOUT)
 ```
 
 Ключевые решения:
 
 - **Выборка.** `SELECT ... WHERE status = 'active' AND COALESCE(last_position_at,
   started_at) < now() - StaleAfter ORDER BY since ASC` — покрыта частичным
-  индексом `trips_active_stale_since_idx` (отдельная миграция `00004`, по
-  тому же выражению `COALESCE(...)`, `WHERE status = 'active'`), так что
-  фильтр и сортировка используют один index scan, а завершённые поездки
-  индекс вообще не видит. Индекс вынесен в отдельную миграцию и построен
-  `CREATE INDEX CONCURRENTLY` (с `-- +goose NO TRANSACTION`): `trips` —
-  таблица с данными, обычный `CREATE INDEX` держал бы её под `ACCESS
-  EXCLUSIVE` на всё время построения. Первыми возвращаются поездки, которые
-  молчат дольше всех. Проверено `EXPLAIN (ANALYZE, BUFFERS)` на тестовых
-  данных — план содержит `Bitmap Index Scan on trips_active_stale_since_idx`
-  (полный вывод — в описании PR).
+  индексом `trips_active_stale_since_idx` (по тому же выражению
+  `COALESCE(...)`, `WHERE status = 'active'`), так что фильтр и сортировка
+  используют один index scan, а завершённые поездки индекс вообще не видит.
+  Индекс построен `CREATE INDEX CONCURRENTLY` (с `-- +goose NO TRANSACTION`):
+  `trips` — таблица с данными, обычный `CREATE INDEX` держал бы её под
+  `ACCESS EXCLUSIVE` на всё время построения. Первыми возвращаются поездки,
+  которые молчат дольше всех. Проверено `EXPLAIN (ANALYZE, BUFFERS)` на
+  тестовых данных — план содержит `Bitmap Index Scan on
+  trips_active_stale_since_idx`.
 - **Очередь и дедупликация.** Горутины на поездку не создаются: одна
   горутина-сканер раскладывает задачи по буферизованному каналу
   (`POSITION_QUEUE_SIZE`), фиксированное число воркеров (`POSITION_WORKERS`)
@@ -253,10 +347,9 @@ Service) объявлены в его `contract.go`, конкретные реа
   (`tripgo.stale_checks{result=dropped}` и, отдельно,
   `tripgo.position_requests{result=dropped}` — запрос к Push Service в этом
   случае не уходил вовсе, но дроп всё равно должен быть виден в дашбордах,
-  построенных по `position_requests`; уровень лога `Warn`):
-  `last_position_at` не менялся,
-  и поездка снова попадёт в выборку на следующем тике. Размер очереди
-  (`tripgo.position_requests.queue.size`) и число активных воркеров
+  построенных по `position_requests`; уровень лога `Warn`): `last_position_at`
+  не менялся, и поездка снова попадёт в выборку на следующем тике. Размер
+  очереди (`tripgo.position_requests.queue.size`) и число активных воркеров
   (`tripgo.position_requests.workers.active`) публикуются как `Int64Gauge` —
   пул сам знает актуальное абсолютное значение (`len(канала)`, атомарный
   счётчик) в момент изменения и просто записывает его, а не дельту.
@@ -274,10 +367,10 @@ Service) объявлены в его `contract.go`, конкретные реа
   проде, управляемая `fakeTicker` в тестах (`pool_test.go`): тесты шлют тики
   вручную, не дожидаясь реального `POSITION_CHECK_INTERVAL`.
 - **Остановка** (`Pool.Stop`, вызывается из `Container.Shutdown` между
-  остановкой HTTP-сервера и закрытием пула БД): сначала останавливается
+  остановкой транспортов и закрытием пула БД): сначала останавливается
   сканер (новые задачи не появляются), затем закрывается канал очереди —
   воркеры дорабатывают то, что уже в буфере, в пределах `ctx`
-  (`SHUTDOWN_TIMEOUT`), и только потом закрываются HTTP-клиент гейтвея
+  (`SHUTDOWN_TIMEOUT`), и только потом закрываются клиент гейтвея
   (`pushClient.Close()`) и пул БД. Проверено `TestPool_StopDrainsBufferedQueueWithinDeadline`
   и `TestMain`/`goleak.VerifyTestMain` — ни один тест пакета не оставляет
   после себя горутины.
@@ -287,11 +380,6 @@ Service) объявлены в его `contract.go`, конкретные реа
   `trace.Link`, а не как дочерний. Вызов Push Service — отдельный спан
   (`push.request_position`), дочерний по отношению к спану обработки
   задачи: туда ведёт обычное распространение `context.Context`, а не `Link`.
-- **Гейтвей в Push Service** (`internal/gateway/push`) — HTTP, одной
-  попыткой, без ретраев (ретраи — в следующей работе), со своим
-  `http.Client` и таймаутом `PUSH_REQUEST_TIMEOUT`; 5xx/429 превращаются в
-  `ErrUnavailable`, остальные 4xx — в `ErrRejected`, транспортные ошибки и
-  таймаут — тоже в `ErrUnavailable`.
 - **Упрощение, оставленное сознательно:** сканер складывает в очередь *весь*
   результат выборки за один тик, без пакетной обработки (батчами) и без
   приоритизации внутри самой очереди сверх сортировки на уровне SQL. При
@@ -304,43 +392,48 @@ Service) объявлены в его `contract.go`, конкретные реа
 ### Слои и направление зависимостей
 
 ```
-            ┌───────────────┐      ┌───────────────────┐
-            │   internal/    │      │     internal/      │
-            │     http/      │      │   repository/trip  │
-            │ (хендлеры,     │      │  (Postgres,         │
-            │  роутер,       │      │   squirrel)         │
-            │  domainerror)  │      │                     │
-            └───────┬────────┘      └─────────┬───────────┘
-                    │                          │
-                    │   зависят от интерфейсов  │
-                    ▼                          ▼
-              ┌─────────────────────────────────────┐
-              │          internal/usecase/trip/*      │
-              │   (create, get, finish — сценарии)    │
-              └───────────────────┬────────────────────┘
-                                  │
-                                  ▼
-                       ┌─────────────────────┐
-                       │  internal/domain/trip │
-                       │  (Trip, Status,       │
-                       │   доменные ошибки)     │
-                       └─────────────────────┘
+     ┌───────────────┐  ┌───────────────┐      ┌───────────────────┐
+     │   internal/    │  │   internal/   │      │     internal/      │
+     │     http/      │  │     grpc/     │      │   repository/trip  │
+     │ (хендлеры,     │  │ (хендлеры,    │      │  (Postgres,         │
+     │  роутер,       │  │  convert,     │      │   squirrel)         │
+     │  domainerror)  │  │  grpcerror)   │      │                     │
+     └───────┬────────┘  └───────┬───────┘      └─────────┬───────────┘
+             │                   │                         │
+             │          зависят от интерфейсов              │
+             ▼                   ▼                         ▼
+             ┌─────────────────────────────────────────────┐
+             │           internal/usecase/trip/*             │
+             │   (create, get, finish, position/* — сценарии) │
+             └───────────────────────┬─────────────────────────┘
+                                     │
+                                     ▼
+                          ┌─────────────────────┐
+                          │  internal/domain/trip │
+                          │  (Trip, Status,       │
+                          │   доменные ошибки)     │
+                          └─────────────────────┘
 ```
 
-Зависимости направлены строго внутрь: `http` и `repository` знают про `usecase`
-(точнее — про интерфейсы, которые `usecase` объявляет для себя как потребитель),
-`usecase` знает только про `domain`, а `domain/trip` не импортирует ничего из
-проекта вообще (`internal/domain/trip/*.go` зависит только от стандартной
-библиотеки и `github.com/google/uuid`). Обратных импортов нет: домен не знает
-про `usecase`, `usecase` не знает про `http`/`repository`/`pgx`/`chi` — это
-закреплено не только соглашением, но и правилами `depguard` в
-`.golangci.yml` (секции `domain`, `usecase`, `http`), так что нарушение
-направления зависимостей падает на `make lint`.
+Зависимости направлены строго внутрь: `http`, `grpc` и `repository` знают про
+`usecase` (точнее — про интерфейсы, которые `usecase` объявляет для себя как
+потребитель), `usecase` знает только про `domain`, а `domain/trip` не
+импортирует ничего из проекта вообще (`internal/domain/trip/*.go` зависит
+только от стандартной библиотеки и `github.com/google/uuid`). Обратных
+импортов нет: домен не знает про `usecase`, `usecase` не знает про
+`http`/`grpc`/`repository`/`pgx`/`chi`/protobuf — это закреплено не только
+соглашением, но и правилами `depguard` в `.golangci.yml` (секции `domain`,
+`usecase`, `http`), так что нарушение направления зависимостей падает на
+`make lint`. Асинхронные входы и выходы (`internal/consumer`, `internal/events`)
+устроены так же: `consumer/tripcommands` зависит от `usecase/trip/create`
+через собственный узкий интерфейс, а не наоборот.
 
 Слой `internal/infra` (`postgres` — пул соединений, `transaction` — менеджер
-транзакций, `telemetry` — трейсы/метрики/логи) — это инфраструктурные детали,
-на которые ссылается только `repository` и `container`; `usecase` их не видит
-напрямую, а работает через собственный интерфейс `txManager`.
+транзакций, `telemetry` — трейсы/метрики/логи, `kafka` — клиент и consumer
+loop) — это инфраструктурные детали, на которые ссылается только
+`repository`/`consumer`/`events` и `container`; `usecase` их не видит
+напрямую, а работает через собственные узкие интерфейсы (`txManager`,
+`metrics`, `events` и т. п.).
 
 ### Где объявлены интерфейсы и почему
 
@@ -349,11 +442,15 @@ Service) объявлены в его `contract.go`, конкретные реа
 
 - `internal/usecase/trip/create/contract.go` (и аналогично у `finish`, `get`)
   объявляет `txManager`, `tripRepository`, `historyRepository`, `clock`,
-  `idGenerator`, `metrics`, `logger` — минимальные интерфейсы, которые
-  требуются именно этому usecase, а не весь API `*pgxpool.Pool` или
-  `*repository.Repository` целиком.
-- `internal/http/trip/create/contract.go` аналогично объявляет интерфейс
-  usecase-слоя, который нужен хендлеру.
+  `idGenerator`, `metrics`, `logger` (у `finish` — ещё и `events`) —
+  минимальные интерфейсы, которые требуются именно этому usecase, а не весь
+  API `*pgxpool.Pool` или `*repository.Repository` целиком.
+- `internal/http/trip/create/contract.go` и `internal/grpc/trip/create`
+  аналогично объявляют интерфейс usecase-слоя, который нужен каждому из
+  транспортов, — независимо друг от друга.
+- `internal/consumer/tripcommands/contract.go` объявляет свои узкие
+  интерфейсы, включая `createTrip` (то, что реально вызывается из
+  `usecase/trip/create`).
 
 Такое расположение даёт две вещи: во-первых, `usecase` не зависит от
 конкретной реализации репозитория (`internal/repository/trip`) и от `pgx` —
@@ -364,9 +461,10 @@ Service) объявлены в его `contract.go`, конкретные реа
 usecase-пакета используются в `*_test.go` рядом (`mocks_test.go`).
 
 Реализации этих интерфейсов (`internal/repository/trip.Repository`,
-`internal/infra/transaction.Manager`, `internal/infra/telemetry.Logger` и
-т. д.) ничего не знают о том, что они удовлетворяют какому-то конкретному
-интерфейсу usecase — связь проверяется только на этапе сборки в контейнере.
+`internal/infra/transaction.Manager`, `internal/infra/telemetry.Logger`,
+`internal/events.TripEvents` и т. д.) ничего не знают о том, что они
+удовлетворяют какому-то конкретному интерфейсу потребителя — связь
+проверяется только на этапе сборки в контейнере.
 
 ### Где собираются зависимости
 
@@ -374,10 +472,13 @@ usecase-пакета используются в `*_test.go` рядом (`mocks_
 (`container.New`, вызывается из `cmd/trip-service/main.go`). Порядок
 инициализации: телеметрия (`telemetry.Setup`) → пул Postgres
 (`postgres.NewPool`, с пингом на старте) → менеджер транзакций
-(`transaction.New`) → репозитории → инструменты метрик → usecase-ы → HTTP-
-хендлеры → роутер → `http.Server`. Остановка (`Container.Shutdown`) идёт в
-обратном порядке: сначала `server.Shutdown` (graceful, ждёт активные
-запросы), затем закрывается пул БД, затем — `telemetry.Shutdown` (чтобы
+(`transaction.New`) → репозитории → инструменты метрик → gRPC-клиент Push
+Service → usecase-ы → Kafka producer/consumer/lag-gauge → HTTP-роутер →
+gRPC-сервер (health, reflection, interceptor'ы). Остановка
+(`Container.Shutdown`) идёт в обратном порядке: HTTP (`graceful`) → gRPC
+(`GracefulStop`) → worker pool → остановка consumer'а (отменой контекста —
+он доработает текущее сообщение) → закрытие Kafka-клиентов → закрытие
+gRPC-соединения к Push Service → пул БД → `telemetry.Shutdown` (чтобы
 последние трейсы/метрики/логи успели экспортироваться). Глобальных
 синглтонов приложения нет: всё, что нужно компонентам, передаётся явно через
 конструкторы (`New(...)`), а не достаётся из пакетных переменных.
@@ -385,21 +486,24 @@ usecase-пакета используются в `*_test.go` рядом (`mocks_
 ### Ошибки
 
 Доменные ошибки (`ErrTripNotFound`, `ErrTripCompleted`, `ErrDriverBusy`,
-`ValidationError`) объявлены в `internal/domain/trip/errors.go`. Перевод
-«ошибка → HTTP Problem» сделан в одном месте —
-`internal/http/domainerror/domainerror.go` (`Problem()` + `Writer.Write`):
-известные доменные ошибки превращаются в нужный код/статус через
-`errors.Is`/`errors.As`, а всё остальное отдаётся наружу как generic
-`500 internal_error` с логированием исходной ошибки внутри сервиса — детали
-внутренних ошибок (например, текст ошибки Postgres) клиенту не передаются.
-
+`ValidationError`) объявлены в `internal/domain/trip/errors.go` — один
+источник истины для обоих транспортов. Перевод «ошибка → HTTP Problem»
+сделан в `internal/http/domainerror/domainerror.go` (`Problem()` +
+`Writer.Write`), перевод «ошибка → gRPC-код» — в
+`internal/grpc/grpcerror/grpcerror.go` (`Status()`): оба используют
+`errors.Is`/`errors.As` по одной и той же таблице известных ошибок, а всё
+остальное отдаётся наружу как generic `500 internal_error` / `INTERNAL` с
+логированием исходной ошибки внутри сервиса — детали внутренних ошибок
+(например, текст ошибки Postgres) клиенту не передаются.
 
 ## Тесты и линтер
 
-- `make test` — unit-тесты (`domain`, `usecase`, хендлеры, `domainerror`,
-  `middleware`, `gateway/push`, `worker/positions`). Пакет `worker/positions`
-  запускается и с `-race`: там же `goleak.VerifyTestMain` проверяет, что
-  тесты не оставляют после себя горутины сканера/воркеров.
+- `make test` — unit-тесты (`domain`, `usecase`, HTTP- и gRPC-хендлеры,
+  `domainerror`/`grpcerror`, `middleware`/`interceptor`, `gateway/push`,
+  `worker/positions`, `consumer/tripcommands`, `events`, `infra/kafka`).
+  Пакет `worker/positions` запускается и с `-race`: там же
+  `goleak.VerifyTestMain` проверяет, что тесты не оставляют после себя
+  горутины сканера/воркеров.
 - `make test-integration` — репозиторий и менеджер транзакций на реальной БД
   (перед запуском: `make migrate`, `.env` от `tripgoctl`); включает
   `AdvanceLastPositionAt`/`ListStaleActive`/`EXPLAIN`-сценарии из раздела про

@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -12,6 +13,7 @@ const protocolHTTPProtobuf = "http/protobuf"
 
 type Config struct {
 	HTTPAddr        string
+	GRPCAddr        string
 	LogLevel        slog.Level
 	ShutdownTimeout time.Duration
 
@@ -35,8 +37,15 @@ type Config struct {
 	PositionStaleAfter    time.Duration
 	PositionWorkers       int
 	PositionQueueSize     int
-	PushHTTPURL           string
+	PushGRPCAddr          string
 	PushRequestTimeout    time.Duration
+
+	BrokerBrokers        []string
+	TripEventsTopic      string
+	TripCommandsTopic    string
+	TripCommandsDLQTopic string
+	ConsumerGroup        string
+	ConsumerLagInterval  time.Duration
 }
 
 func Load() (*Config, error) {
@@ -44,6 +53,7 @@ func Load() (*Config, error) {
 
 	cfg := &Config{
 		HTTPAddr:       getEnvDefault("HTTP_ADDR", ":8080"),
+		GRPCAddr:       getEnvDefault("GRPC_ADDR", ":9091"),
 		ServiceVersion: getEnvDefault("SERVICE_VERSION", "dev"),
 	}
 
@@ -72,8 +82,15 @@ func Load() (*Config, error) {
 	cfg.PositionStaleAfter = getDurationDefault("POSITION_STALE_AFTER", 60*time.Second, &errs)
 	cfg.PositionWorkers = getIntDefault("POSITION_WORKERS", 4, &errs)
 	cfg.PositionQueueSize = getIntDefault("POSITION_QUEUE_SIZE", 100, &errs)
-	cfg.PushHTTPURL = mustString("PUSH_HTTP_URL", &errs)
+	cfg.PushGRPCAddr = mustString("PUSH_GRPC_ADDR", &errs)
 	cfg.PushRequestTimeout = getDurationDefault("PUSH_REQUEST_TIMEOUT", time.Second, &errs)
+
+	cfg.BrokerBrokers = mustStringList("BROKER_BROKERS", &errs)
+	cfg.TripEventsTopic = getEnvDefault("TRIP_EVENTS_TOPIC", "trip.events.v1")
+	cfg.TripCommandsTopic = getEnvDefault("TRIP_COMMANDS_TOPIC", "trip.commands.v1")
+	cfg.TripCommandsDLQTopic = getEnvDefault("TRIP_COMMANDS_DLQ_TOPIC", "trip.commands.v1.dlq")
+	cfg.ConsumerGroup = getEnvDefault("CONSUMER_GROUP", "trip-service")
+	cfg.ConsumerLagInterval = getDurationDefault("CONSUMER_LAG_INTERVAL", 15*time.Second, &errs)
 
 	validateRanges(cfg, &errs)
 
@@ -99,6 +116,7 @@ func validateRanges(cfg *Config, errs *[]string) {
 		{"POSITION_CHECK_INTERVAL", cfg.PositionCheckInterval},
 		{"POSITION_STALE_AFTER", cfg.PositionStaleAfter},
 		{"PUSH_REQUEST_TIMEOUT", cfg.PushRequestTimeout},
+		{"CONSUMER_LAG_INTERVAL", cfg.ConsumerLagInterval},
 	}
 	for _, d := range positiveDurations {
 		if d.v <= 0 {
@@ -111,6 +129,9 @@ func validateRanges(cfg *Config, errs *[]string) {
 	}
 	if cfg.PositionQueueSize <= 0 {
 		*errs = append(*errs, fmt.Sprintf("POSITION_QUEUE_SIZE: must be > 0, got %d", cfg.PositionQueueSize))
+	}
+	if len(cfg.BrokerBrokers) == 0 {
+		*errs = append(*errs, "BROKER_BROKERS: must list at least one broker")
 	}
 
 	if cfg.DatabaseMaxConns <= 0 {
@@ -166,6 +187,22 @@ func getIntDefault(key string, def int, errs *[]string) int {
 		return def
 	}
 	return n
+}
+
+func mustStringList(key string, errs *[]string) []string {
+	v := os.Getenv(key)
+	if v == "" {
+		*errs = append(*errs, fmt.Sprintf("%s is required", key))
+		return nil
+	}
+	parts := strings.Split(v, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func mustString(key string, errs *[]string) string {

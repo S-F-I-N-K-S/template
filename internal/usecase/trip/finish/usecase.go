@@ -16,11 +16,14 @@ type UseCase struct {
 	history historyRepository
 	clk     clock
 	m       metrics
+	ev      events
 	log     logger
 }
 
-func New(tx txManager, trips tripRepository, history historyRepository, clk clock, m metrics, log logger) *UseCase {
-	return &UseCase{tx: tx, trips: trips, history: history, clk: clk, m: m, log: log}
+func New(tx txManager, trips tripRepository, history historyRepository, clk clock,
+	m metrics, ev events, log logger,
+) *UseCase {
+	return &UseCase{tx: tx, trips: trips, history: history, clk: clk, m: m, ev: ev, log: log}
 }
 
 func (u *UseCase) Execute(ctx context.Context, id uuid.UUID) (domaintrip.Trip, error) {
@@ -58,5 +61,8 @@ func (u *UseCase) Execute(ctx context.Context, id uuid.UUID) (domaintrip.Trip, e
 
 	u.m.TripCompleted(ctx)
 	u.log.InfoCtx(ctx, "trip completed", "trip_id", completed.ID, "driver_id", completed.DriverID)
+
+	u.ev.TripCompleted(ctx, completed)
+
 	return completed, nil
 }

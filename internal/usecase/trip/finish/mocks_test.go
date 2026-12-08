@@ -185,6 +185,36 @@ func (mr *MockmetricsMockRecorder) TripCompleted(ctx any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TripCompleted", reflect.TypeOf((*Mockmetrics)(nil).TripCompleted), ctx)
 }
 
+type Mockevents struct {
+	ctrl     *gomock.Controller
+	recorder *MockeventsMockRecorder
+	isgomock struct{}
+}
+
+type MockeventsMockRecorder struct {
+	mock *Mockevents
+}
+
+func NewMockevents(ctrl *gomock.Controller) *Mockevents {
+	mock := &Mockevents{ctrl: ctrl}
+	mock.recorder = &MockeventsMockRecorder{mock}
+	return mock
+}
+
+func (m *Mockevents) EXPECT() *MockeventsMockRecorder {
+	return m.recorder
+}
+
+func (m *Mockevents) TripCompleted(ctx context.Context, t trip.Trip) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "TripCompleted", ctx, t)
+}
+
+func (mr *MockeventsMockRecorder) TripCompleted(ctx, t any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TripCompleted", reflect.TypeOf((*Mockevents)(nil).TripCompleted), ctx, t)
+}
+
 type Mocklogger struct {
 	ctrl     *gomock.Controller
 	recorder *MockloggerMockRecorder
