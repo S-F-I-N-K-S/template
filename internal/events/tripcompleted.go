@@ -30,7 +30,7 @@ type producer interface {
 }
 
 type metrics interface {
-	EventPublished(ctx context.Context, result string)
+	EventPublished(ctx context.Context, eventType, result string)
 }
 
 type logger interface {
@@ -42,18 +42,24 @@ type idGenerator interface {
 }
 
 type TripEvents struct {
-	producer producer
-	topic    string
-	gen      idGenerator
-	m        metrics
-	log      logger
+	producer       producer
+	topic          string
+	gen            idGenerator
+	publishTimeout time.Duration
+	m              metrics
+	log            logger
 }
 
-func NewTripEvents(producer producer, topic string, gen idGenerator, m metrics, log logger) *TripEvents {
-	return &TripEvents{producer: producer, topic: topic, gen: gen, m: m, log: log}
+func NewTripEvents(producer producer, topic string, gen idGenerator, publishTimeout time.Duration,
+	m metrics, log logger,
+) *TripEvents {
+	return &TripEvents{producer: producer, topic: topic, gen: gen, publishTimeout: publishTimeout, m: m, log: log}
 }
 
 func (e *TripEvents) TripCompleted(ctx context.Context, t domaintrip.Trip) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.publishTimeout)
+	defer cancel()
+
 	finishedAt := t.FinishedAt
 	var finishedAtVal time.Time
 	if finishedAt != nil {
@@ -76,7 +82,7 @@ func (e *TripEvents) TripCompleted(ctx context.Context, t domaintrip.Trip) {
 	payload, err := json.Marshal(body)
 	if err != nil {
 		e.log.ErrorCtx(ctx, "marshal trip completed event failed", "trip_id", t.ID, "err", err)
-		e.m.EventPublished(ctx, "error")
+		e.m.EventPublished(ctx, eventTypeTripCompleted, "error")
 		return
 	}
 
@@ -92,9 +98,9 @@ func (e *TripEvents) TripCompleted(ctx context.Context, t domaintrip.Trip) {
 	})
 	if err != nil {
 		e.log.ErrorCtx(ctx, "publish trip completed event failed", "trip_id", t.ID, "event_id", eventID, "err", err)
-		e.m.EventPublished(ctx, "error")
+		e.m.EventPublished(ctx, eventTypeTripCompleted, "error")
 		return
 	}
 
-	e.m.EventPublished(ctx, "success")
+	e.m.EventPublished(ctx, eventTypeTripCompleted, "ok")
 }

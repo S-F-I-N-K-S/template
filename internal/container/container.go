@@ -56,10 +56,12 @@ import (
 type Container struct {
 	server     *stdhttp.Server
 	grpcServer *grpc.Server
+	grpcLis    net.Listener
 	pool       *pgxpool.Pool
 	telemetry  *telemetry.Telemetry
 	workers    *workerpositions.Pool
 	pushConn   *grpc.ClientConn
+	pushClient *pushgw.Gateway
 
 	producerClient *kafka.Producer
 	consumer       *kafka.Consumer
@@ -130,10 +132,17 @@ func New(ctx context.Context, cfg *config.Config) (*Container, error) {
 	if err != nil {
 		return nil, shutdownOnErr(tm, pool, err)
 	}
+	messagingMetrics, err := telemetry.NewMessagingMetrics(meter)
+	if err != nil {
+		return nil, shutdownOnErr(tm, pool, err)
+	}
 
 	errs := domainerror.NewWriter(log)
 
-	pushConn, err := grpc.NewClient(cfg.PushGRPCAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	pushConn, err := grpc.NewClient(cfg.PushGRPCAddr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithChainUnaryInterceptor(grpcinterceptor.ClientMetrics(grpcMetrics)),
+	)
 	if err != nil {
 		return nil, shutdownOnErr(tm, pool, fmt.Errorf("dial push service: %w", err))
 	}
@@ -161,8 +170,8 @@ func New(ctx context.Context, cfg *config.Config) (*Container, error) {
 	if err != nil {
 		return nil, shutdownOnErr(tm, pool, err)
 	}
-	producer := kafka.NewProducer(producerClient)
-	tripEvents := events.NewTripEvents(producer, cfg.TripEventsTopic, uuidGen{}, eventMetrics, log)
+	producer := kafka.NewProducer(producerClient, messagingMetrics)
+	tripEvents := events.NewTripEvents(producer, cfg.TripEventsTopic, uuidGen{}, cfg.EventPublishTimeout, eventMetrics, log)
 
 	createUC := ucCreate.New(txm, trips, history, systemClock{}, uuidGen{}, tripMetrics, log)
 	getUC := ucGet.New(trips, log)
@@ -176,7 +185,7 @@ func New(ctx context.Context, cfg *config.Config) (*Container, error) {
 		return nil, shutdownOnErr(tm, pool, err)
 	}
 	commandHandler := tripcommands.NewHandler(txm, processedCommands, createUC, commandMetrics, log)
-	consumer := kafka.NewConsumer(consumerClient, commandHandler, dlqSink, log)
+	consumer := kafka.NewConsumer(consumerClient, commandHandler, dlqSink, commandMetrics, cfg.ShutdownTimeout, log)
 
 	lagGauge, err := kafka.NewLagGauge(cfg.BrokerBrokers, cfg.ConsumerGroup, []string{cfg.TripCommandsTopic},
 		cfg.ConsumerLagInterval, commandMetrics.ConsumerLag, log)
@@ -243,7 +252,7 @@ func New(ctx context.Context, cfg *config.Config) (*Container, error) {
 
 	go func() {
 		if err := grpcServer.Serve(grpcLis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
-			log.ErrorCtx(consumerCtx, "grpc server stopped", "err", err)
+			log.ErrorCtx(context.Background(), "grpc server stopped", "err", err)
 		}
 	}()
 
@@ -257,10 +266,12 @@ func New(ctx context.Context, cfg *config.Config) (*Container, error) {
 			IdleTimeout:       cfg.HTTPIdleTimeout,
 		},
 		grpcServer:     grpcServer,
+		grpcLis:        grpcLis,
 		pool:           pool,
 		telemetry:      tm,
 		workers:        workerPool,
 		pushConn:       pushConn,
+		pushClient:     pushClient,
 		producerClient: producer,
 		consumer:       consumer,
 		lagGauge:       lagGauge,
@@ -313,7 +324,6 @@ func (c *Container) Shutdown(ctx context.Context) error {
 	c.lagGauge.Close()
 	c.producerClient.Close()
 
-	c.pushConn.Close()
 	if err := c.pushConn.Close(); err != nil {
 		errs = append(errs, err)
 	}

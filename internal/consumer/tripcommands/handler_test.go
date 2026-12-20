@@ -89,8 +89,8 @@ func TestHandle_Created(t *testing.T) {
 	if cmds.inserted[commandID] != trip.ID {
 		t.Errorf("processed_commands not recorded for %v", commandID)
 	}
-	if len(m.results) != 1 || m.results[0] != "created" {
-		t.Errorf("metrics = %v, want [created]", m.results)
+	if len(m.results) != 1 || m.results[0] != "ok" {
+		t.Errorf("metrics = %v, want [ok]", m.results)
 	}
 }
 
@@ -129,8 +129,8 @@ func TestHandle_Conflict_GoesToDLQ(t *testing.T) {
 	if !errors.Is(err, domaintrip.ErrDriverBusy) {
 		t.Errorf("err = %v, want wrapping ErrDriverBusy", err)
 	}
-	if len(m.results) != 1 || m.results[0] != "conflict" {
-		t.Errorf("metrics = %v, want [conflict]", m.results)
+	if len(m.results) != 0 {
+		t.Errorf("metrics = %v, want none from Handler itself", m.results)
 	}
 }
 
@@ -144,8 +144,8 @@ func TestHandle_InvalidJSON_GoesToDLQ(t *testing.T) {
 	if err == nil {
 		t.Fatal("Handle() err = nil, want error")
 	}
-	if len(m.results) != 1 || m.results[0] != "invalid" {
-		t.Errorf("metrics = %v, want [invalid]", m.results)
+	if len(m.results) != 0 {
+		t.Errorf("metrics = %v, want none from Handler itself", m.results)
 	}
 }
 
@@ -160,7 +160,7 @@ func TestHandle_MissingCommandID_GoesToDLQ(t *testing.T) {
 	if err == nil {
 		t.Fatal("Handle() err = nil, want error")
 	}
-	if len(m.results) != 1 || m.results[0] != "invalid" {
-		t.Errorf("metrics = %v, want [invalid]", m.results)
+	if len(m.results) != 0 {
+		t.Errorf("metrics = %v, want none from Handler itself", m.results)
 	}
 }

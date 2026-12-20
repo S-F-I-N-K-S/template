@@ -3,6 +3,7 @@ package interceptor
 import (
 	"context"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc"
@@ -15,10 +16,17 @@ type Logger interface {
 	ErrorCtx(ctx context.Context, msg string, args ...any)
 }
 
-type Instruments interface {
+type ServerInstruments interface {
 	ActiveAdd(ctx context.Context, delta int64, method string)
-	RecordDuration(ctx context.Context, seconds float64, method string, code codes.Code)
-	CountRequest(ctx context.Context, method string, code codes.Code)
+	RecordServerDuration(ctx context.Context, seconds float64, method string, code codes.Code)
+}
+
+type ClientInstruments interface {
+	RecordClientDuration(ctx context.Context, seconds float64, method string, code codes.Code)
+}
+
+func methodName(fullMethod string) string {
+	return strings.TrimPrefix(fullMethod, "/")
 }
 
 func Recover(log Logger) grpc.UnaryServerInterceptor {
@@ -54,19 +62,30 @@ func Logging(log Logger) grpc.UnaryServerInterceptor {
 	}
 }
 
-func Metrics(in Instruments) grpc.UnaryServerInterceptor {
+func Metrics(in ServerInstruments) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		method := methodName(info.FullMethod)
+
 		start := time.Now()
-		in.ActiveAdd(ctx, 1, info.FullMethod)
+		in.ActiveAdd(ctx, 1, method)
 		defer func() {
-			in.ActiveAdd(ctx, -1, info.FullMethod)
+			in.ActiveAdd(ctx, -1, method)
 		}()
 
 		resp, err := handler(ctx, req)
 
-		code := status.Code(err)
-		in.RecordDuration(ctx, time.Since(start).Seconds(), info.FullMethod, code)
-		in.CountRequest(ctx, info.FullMethod, code)
+		in.RecordServerDuration(ctx, time.Since(start).Seconds(), method, status.Code(err))
 		return resp, err
+	}
+}
+
+func ClientMetrics(in ClientInstruments) grpc.UnaryClientInterceptor {
+	return func(ctx context.Context, fullMethod string, req, reply any, cc *grpc.ClientConn,
+		invoker grpc.UnaryInvoker, opts ...grpc.CallOption,
+	) error {
+		start := time.Now()
+		err := invoker(ctx, fullMethod, req, reply, cc, opts...)
+		in.RecordClientDuration(ctx, time.Since(start).Seconds(), methodName(fullMethod), status.Code(err))
+		return err
 	}
 }

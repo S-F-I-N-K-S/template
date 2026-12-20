@@ -24,6 +24,7 @@ func NewConsumerClient(brokers []string, group string, topics ...string) (*kgo.C
 		kgo.ConsumeTopics(topics...),
 		kgo.DisableAutoCommit(),
 		kgo.RequireStableFetchOffsets(),
+		kgo.BlockRebalanceOnPoll(),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 	)
 	if err != nil {

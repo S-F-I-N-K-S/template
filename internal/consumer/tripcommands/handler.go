@@ -25,7 +25,6 @@ func NewHandler(tx txManager, cmds processedCommands, create createTrip, m metri
 func (h *Handler) Handle(ctx context.Context, msg kafka.ConsumedMessage) error {
 	cmd, err := parseCommand(msg.Value)
 	if err != nil {
-		h.m.CommandConsumed(ctx, "invalid")
 		h.log.ErrorCtx(ctx, "trip command: invalid message", "err", err)
 		return fmt.Errorf("parse create trip command: %w", err)
 	}
@@ -64,13 +63,12 @@ func (h *Handler) Handle(ctx context.Context, msg kafka.ConsumedMessage) error {
 		return nil
 	})
 	if txErr != nil {
-		result := "error"
+		logReason := "internal error"
 		if errors.Is(txErr, domaintrip.ErrDriverBusy) {
-			result = "conflict"
+			logReason = "conflict: driver busy"
 		}
-		h.m.CommandConsumed(ctx, result)
 		h.log.ErrorCtx(ctx, "trip command processing failed",
-			"command_id", cmd.CommandID, "driver_id", cmd.DriverID, "err", txErr)
+			"command_id", cmd.CommandID, "driver_id", cmd.DriverID, "reason", logReason, "err", txErr)
 		return fmt.Errorf("process create trip command %s: %w", cmd.CommandID, txErr)
 	}
 
@@ -81,7 +79,7 @@ func (h *Handler) Handle(ctx context.Context, msg kafka.ConsumedMessage) error {
 		return nil
 	}
 
-	h.m.CommandConsumed(ctx, "created")
+	h.m.CommandConsumed(ctx, "ok")
 	h.log.InfoCtx(ctx, "trip created from command",
 		"command_id", cmd.CommandID, "trip_id", createdID, "driver_id", cmd.DriverID)
 	return nil

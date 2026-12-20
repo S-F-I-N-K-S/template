@@ -27,9 +27,13 @@ func (f *fakeProducer) Publish(_ context.Context, msg kafka.Message) error {
 	return f.err
 }
 
-type fakeMetrics struct{ results []string }
+type fakeMetrics struct {
+	eventTypes []string
+	results    []string
+}
 
-func (m *fakeMetrics) EventPublished(_ context.Context, result string) {
+func (m *fakeMetrics) EventPublished(_ context.Context, eventType, result string) {
+	m.eventTypes = append(m.eventTypes, eventType)
 	m.results = append(m.results, result)
 }
 
@@ -56,7 +60,7 @@ func TestTripCompleted_Success(t *testing.T) {
 	producer := &fakeProducer{}
 	m := &fakeMetrics{}
 
-	pub := events.NewTripEvents(producer, "trip.events.v1", fixedGen{eventID}, m, discardLogger{})
+	pub := events.NewTripEvents(producer, "trip.events.v1", fixedGen{eventID}, time.Second, m, discardLogger{})
 	pub.TripCompleted(context.Background(), trip)
 
 	if producer.got.Topic != "trip.events.v1" {
@@ -86,8 +90,11 @@ func TestTripCompleted_Success(t *testing.T) {
 		t.Errorf("event_type = %v", body["event_type"])
 	}
 
-	if len(m.results) != 1 || m.results[0] != "success" {
-		t.Errorf("metrics = %v, want [success]", m.results)
+	if len(m.results) != 1 || m.results[0] != "ok" {
+		t.Errorf("metrics = %v, want [ok]", m.results)
+	}
+	if len(m.eventTypes) != 1 || m.eventTypes[0] != "trip.completed" {
+		t.Errorf("event types = %v, want [trip.completed]", m.eventTypes)
 	}
 }
 
@@ -96,7 +103,7 @@ func TestTripCompleted_PublishError_DoesNotPanic(t *testing.T) {
 	producer := &fakeProducer{err: context.DeadlineExceeded}
 	m := &fakeMetrics{}
 
-	pub := events.NewTripEvents(producer, "trip.events.v1", fixedGen{uuid.New()}, m, discardLogger{})
+	pub := events.NewTripEvents(producer, "trip.events.v1", fixedGen{uuid.New()}, time.Second, m, discardLogger{})
 	pub.TripCompleted(context.Background(), trip)
 
 	if len(m.results) != 1 || m.results[0] != "error" {

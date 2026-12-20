@@ -9,45 +9,46 @@ import (
 )
 
 type GRPCInstruments struct {
-	Duration metric.Float64Histogram
-	Active   metric.Int64UpDownCounter
-	Requests metric.Int64Counter
+	ServerDuration metric.Float64Histogram
+	ClientDuration metric.Float64Histogram
+	Active         metric.Int64UpDownCounter
 }
 
 func NewGRPCInstruments(m metric.Meter) (*GRPCInstruments, error) {
-	duration, err := m.Float64Histogram("grpc.server.request.duration",
-		metric.WithDescription("gRPC request duration in seconds"),
+	serverDuration, err := m.Float64Histogram("rpc.server.duration",
+		metric.WithDescription("Duration of an incoming gRPC call"),
 		metric.WithUnit("s"))
 	if err != nil {
 		return nil, err
 	}
-	active, err := m.Int64UpDownCounter("grpc.server.active_requests",
-		metric.WithDescription("Number of in-flight gRPC requests"))
+	clientDuration, err := m.Float64Histogram("rpc.client.duration",
+		metric.WithDescription("Duration of an outgoing gRPC call"),
+		metric.WithUnit("s"))
 	if err != nil {
 		return nil, err
 	}
-	requests, err := m.Int64Counter("grpc.server.requests",
-		metric.WithDescription("Total number of gRPC requests"))
+	active, err := m.Int64UpDownCounter("rpc.server.active_requests",
+		metric.WithDescription("Number of in-flight incoming gRPC requests"))
 	if err != nil {
 		return nil, err
 	}
-	return &GRPCInstruments{Duration: duration, Active: active, Requests: requests}, nil
+	return &GRPCInstruments{ServerDuration: serverDuration, ClientDuration: clientDuration, Active: active}, nil
 }
 
 func (g *GRPCInstruments) ActiveAdd(ctx context.Context, v int64, method string) {
 	g.Active.Add(ctx, v, metric.WithAttributes(attribute.String("rpc.method", method)))
 }
 
-func (g *GRPCInstruments) RecordDuration(ctx context.Context, seconds float64, method string, code codes.Code) {
-	g.Duration.Record(ctx, seconds, metric.WithAttributes(
+func (g *GRPCInstruments) RecordServerDuration(ctx context.Context, seconds float64, method string, code codes.Code) {
+	g.ServerDuration.Record(ctx, seconds, metric.WithAttributes(
 		attribute.String("rpc.method", method),
-		attribute.String("rpc.grpc.status_code", code.String()),
+		attribute.Int("rpc.grpc.status_code", int(code)),
 	))
 }
 
-func (g *GRPCInstruments) CountRequest(ctx context.Context, method string, code codes.Code) {
-	g.Requests.Add(ctx, 1, metric.WithAttributes(
+func (g *GRPCInstruments) RecordClientDuration(ctx context.Context, seconds float64, method string, code codes.Code) {
+	g.ClientDuration.Record(ctx, seconds, metric.WithAttributes(
 		attribute.String("rpc.method", method),
-		attribute.String("rpc.grpc.status_code", code.String()),
+		attribute.Int("rpc.grpc.status_code", int(code)),
 	))
 }

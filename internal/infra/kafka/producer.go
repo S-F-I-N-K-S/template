@@ -3,16 +3,22 @@ package kafka
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-type Producer struct {
-	cl *kgo.Client
+type metrics interface {
+	RecordPublishDuration(ctx context.Context, seconds float64, destination string)
 }
 
-func NewProducer(cl *kgo.Client) *Producer {
-	return &Producer{cl: cl}
+type Producer struct {
+	cl *kgo.Client
+	m  metrics
+}
+
+func NewProducer(cl *kgo.Client, m metrics) *Producer {
+	return &Producer{cl: cl, m: m}
 }
 
 type Message struct {
@@ -32,7 +38,10 @@ func (p *Producer) Publish(ctx context.Context, msg Message) error {
 		rec.Headers = append(rec.Headers, kgo.RecordHeader{Key: k, Value: []byte(v)})
 	}
 
+	start := time.Now()
 	res := p.cl.ProduceSync(ctx, rec)
+	p.m.RecordPublishDuration(ctx, time.Since(start).Seconds(), msg.Topic)
+
 	if err := res.FirstErr(); err != nil {
 		return fmt.Errorf("produce to %s: %w", msg.Topic, err)
 	}

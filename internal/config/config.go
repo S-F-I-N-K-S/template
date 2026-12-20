@@ -46,6 +46,7 @@ type Config struct {
 	TripCommandsDLQTopic string
 	ConsumerGroup        string
 	ConsumerLagInterval  time.Duration
+	EventPublishTimeout  time.Duration
 }
 
 func Load() (*Config, error) {
@@ -91,6 +92,7 @@ func Load() (*Config, error) {
 	cfg.TripCommandsDLQTopic = getEnvDefault("TRIP_COMMANDS_DLQ_TOPIC", "trip.commands.v1.dlq")
 	cfg.ConsumerGroup = getEnvDefault("CONSUMER_GROUP", "trip-service")
 	cfg.ConsumerLagInterval = getDurationDefault("CONSUMER_LAG_INTERVAL", 15*time.Second, &errs)
+	cfg.EventPublishTimeout = getDurationDefault("EVENT_PUBLISH_TIMEOUT", 2*time.Second, &errs)
 
 	validateRanges(cfg, &errs)
 
@@ -117,6 +119,7 @@ func validateRanges(cfg *Config, errs *[]string) {
 		{"POSITION_STALE_AFTER", cfg.PositionStaleAfter},
 		{"PUSH_REQUEST_TIMEOUT", cfg.PushRequestTimeout},
 		{"CONSUMER_LAG_INTERVAL", cfg.ConsumerLagInterval},
+		{"EVENT_PUBLISH_TIMEOUT", cfg.EventPublishTimeout},
 	}
 	for _, d := range positiveDurations {
 		if d.v <= 0 {
