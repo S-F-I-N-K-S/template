@@ -13,6 +13,8 @@ import (
 	"github.com/S-F-I-N-K-S/template/internal/infra/kafka"
 )
 
+const tripCompletedEventType = "trip.completed"
+
 type discardLogger struct{}
 
 func (discardLogger) ErrorCtx(context.Context, string, ...any) {}
@@ -69,7 +71,7 @@ func TestTripCompleted_Success(t *testing.T) {
 	if string(producer.got.Key) != trip.ID.String() {
 		t.Errorf("key = %q, want %q", producer.got.Key, trip.ID.String())
 	}
-	if producer.got.Headers["event_type"] != "trip.completed" {
+	if producer.got.Headers["event_type"] != tripCompletedEventType {
 		t.Errorf("event_type header = %q", producer.got.Headers["event_type"])
 	}
 	if producer.got.Headers["event_id"] != eventID.String() {
@@ -86,15 +88,15 @@ func TestTripCompleted_Success(t *testing.T) {
 	if body["trip_id"] != trip.ID.String() {
 		t.Errorf("trip_id = %v, want %v", body["trip_id"], trip.ID)
 	}
-	if body["event_type"] != "trip.completed" {
+	if body["event_type"] != tripCompletedEventType {
 		t.Errorf("event_type = %v", body["event_type"])
 	}
 
 	if len(m.results) != 1 || m.results[0] != "ok" {
 		t.Errorf("metrics = %v, want [ok]", m.results)
 	}
-	if len(m.eventTypes) != 1 || m.eventTypes[0] != "trip.completed" {
-		t.Errorf("event types = %v, want [trip.completed]", m.eventTypes)
+	if len(m.eventTypes) != 1 || m.eventTypes[0] != tripCompletedEventType {
+		t.Errorf("event types = %v, want [%s]", m.eventTypes, tripCompletedEventType)
 	}
 }
 
@@ -104,7 +106,7 @@ func TestTripCompleted_PublishError_DoesNotPanic(t *testing.T) {
 	m := &fakeMetrics{}
 
 	pub := events.NewTripEvents(producer, "trip.events.v1", fixedGen{uuid.New()}, time.Second, m, discardLogger{})
-	pub.TripCompleted(context.Background(), trip)
+	pub.TripCompleted(context.Background(), trip) // must not panic, must not return anything
 
 	if len(m.results) != 1 || m.results[0] != "error" {
 		t.Errorf("metrics = %v, want [error]", m.results)
