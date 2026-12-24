@@ -19,6 +19,7 @@ type deps struct {
 	history *MockhistoryRepository
 	clock   *Mockclock
 	metrics *Mockmetrics
+	events  *Mockevents
 	log     *Mocklogger
 }
 
@@ -31,6 +32,7 @@ func newDeps(t *testing.T) (*gomock.Controller, deps) {
 		history: NewMockhistoryRepository(ctrl),
 		clock:   NewMockclock(ctrl),
 		metrics: NewMockmetrics(ctrl),
+		events:  NewMockevents(ctrl),
 		log:     NewMocklogger(ctrl),
 	}
 }
@@ -69,9 +71,10 @@ func TestExecute_Success(t *testing.T) {
 	d.trips.EXPECT().Finish(gomock.Any(), id, now).Return(nil)
 	d.history.EXPECT().AppendHistory(gomock.Any(), id, string(domaintrip.StatusActive), string(domaintrip.StatusCompleted), "trip finished").Return(nil)
 	d.metrics.EXPECT().TripCompleted(gomock.Any())
+	d.events.EXPECT().TripCompleted(gomock.Any(), gomock.Any())
 	d.log.EXPECT().InfoCtx(gomock.Any(), "trip completed", gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any())
 
-	uc := New(d.tx, d.trips, d.history, d.clock, d.metrics, d.log)
+	uc := New(d.tx, d.trips, d.history, d.clock, d.metrics, d.events, d.log)
 	got, err := uc.Execute(context.Background(), id)
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -91,7 +94,7 @@ func TestExecute_NotFound(t *testing.T) {
 	d.trips.EXPECT().GetByID(gomock.Any(), id).Return(domaintrip.Trip{}, domaintrip.ErrTripNotFound)
 	d.log.EXPECT().InfoCtx(gomock.Any(), "trip finish: not found", gomock.Any(), gomock.Any())
 
-	uc := New(d.tx, d.trips, d.history, d.clock, d.metrics, d.log)
+	uc := New(d.tx, d.trips, d.history, d.clock, d.metrics, d.events, d.log)
 	_, err := uc.Execute(context.Background(), id)
 	if !errors.Is(err, domaintrip.ErrTripNotFound) {
 		t.Fatalf("err = %v, want ErrTripNotFound", err)
@@ -113,7 +116,7 @@ func TestExecute_AlreadyCompleted(t *testing.T) {
 	d.trips.EXPECT().GetByID(gomock.Any(), id).Return(tr, nil)
 	d.log.EXPECT().InfoCtx(gomock.Any(), "trip finish conflict: already completed", gomock.Any(), gomock.Any())
 
-	uc := New(d.tx, d.trips, d.history, d.clock, d.metrics, d.log)
+	uc := New(d.tx, d.trips, d.history, d.clock, d.metrics, d.events, d.log)
 	_, err := uc.Execute(context.Background(), id)
 	if !errors.Is(err, domaintrip.ErrTripCompleted) {
 		t.Fatalf("err = %v, want ErrTripCompleted", err)
@@ -135,7 +138,7 @@ func TestExecute_RepoError(t *testing.T) {
 	d.trips.EXPECT().Finish(gomock.Any(), id, now).Return(dbErr)
 	d.log.EXPECT().ErrorCtx(gomock.Any(), "trip finish failed", gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any())
 
-	uc := New(d.tx, d.trips, d.history, d.clock, d.metrics, d.log)
+	uc := New(d.tx, d.trips, d.history, d.clock, d.metrics, d.events, d.log)
 	_, err := uc.Execute(context.Background(), id)
 	if !errors.Is(err, dbErr) {
 		t.Fatalf("err = %v, want wrapped db error", err)

@@ -21,8 +21,9 @@ const (
 	envPositionStaleAfter     = "POSITION_STALE_AFTER"
 	envPositionWorkers        = "POSITION_WORKERS"
 	envPositionQueueSize      = "POSITION_QUEUE_SIZE"
-	envPushHTTPURL            = "PUSH_HTTP_URL"
+	envPushGRPCAddr           = "PUSH_GRPC_ADDR"
 	envPushRequestTimeout     = "PUSH_REQUEST_TIMEOUT"
+	envBrokerBrokers          = "BROKER_BROKERS"
 	testDatabaseURL           = "postgres://user:pass@localhost:5432/db" //nolint:gosec // G101: тестовый DSN, не секрет
 )
 
@@ -37,7 +38,8 @@ func baseEnv(t *testing.T) {
 		envDatabaseQueryTimeout:   "5s",
 		envDatabaseMaxConnLife:    "1h",
 		envOTLPEndpoint:           "http://localhost:4318",
-		envPushHTTPURL:            "http://localhost:8090",
+		envPushGRPCAddr:           "localhost:9000",
+		envBrokerBrokers:          "localhost:9092",
 	}
 	for k, v := range vars {
 		t.Setenv(k, v)
@@ -109,9 +111,14 @@ func TestLoad_RangeValidation(t *testing.T) {
 			wantErr: envPositionQueueSize,
 		},
 		{
-			name:    "missing push http url",
-			env:     map[string]string{envPushHTTPURL: ""},
-			wantErr: envPushHTTPURL,
+			name:    "missing push grpc addr",
+			env:     map[string]string{envPushGRPCAddr: ""},
+			wantErr: envPushGRPCAddr,
+		},
+		{
+			name:    "missing broker brokers",
+			env:     map[string]string{envBrokerBrokers: ""},
+			wantErr: envBrokerBrokers,
 		},
 		{
 			name:    "zero push request timeout",
